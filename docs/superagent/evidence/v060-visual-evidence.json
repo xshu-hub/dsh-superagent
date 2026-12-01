@@ -1,0 +1,340 @@
+{
+  "schemaVersion": "uizze.visual-evidence.v1",
+  "scope": "SuperAgent 0.6.0 board, issue browsing/detail, run routing, and native chat handoff",
+  "platform": "web",
+  "sources": [
+    {
+      "path": "../../../package.json",
+      "sha256": "3784055c9bdb5541b313ac9eba3a98c69ec1d66d86cdbcf46d3daa64a73a3511"
+    },
+    {
+      "path": "../../../dist/client.js",
+      "sha256": "d85a417fbd90257ef64b10e1a0b386262b001f6c3587d81be623f775693e59c3"
+    },
+    {
+      "path": "../../../local-dsh-superagent-0.6.0.tgz",
+      "sha256": "c7eb505310f4ebbd81d2eef5aa5db0cbab81319f75e10f2228ef8130157ce5c3"
+    },
+    {
+      "path": "../../../src/client/index.js",
+      "sha256": "7cb45d79b3f5ddf41ea4ad55fb18b8caf2d3f0ea928dcabf9c1df020dd59d343"
+    },
+    {
+      "path": "../../../src/client/styles.js",
+      "sha256": "2e75ca8241e8c86ccac3d043cab94343ba46e8b618021f3af961648eb3f7d6df"
+    },
+    {
+      "path": "../../../src/client/locales.js",
+      "sha256": "72fa68a8209932775eda46df7d64994e192368c3e2974d114f98b835f8ffa475"
+    },
+    {
+      "path": "../../../src/client/board.js",
+      "sha256": "406691c1e4150676d4249431009529ec01b628272a3744a5806154b8b1db4e69"
+    },
+    {
+      "path": "../../../src/client/board-styles.js",
+      "sha256": "e73ff667421afed6b90ade258415a6c8e5ce16884e5dcb2bff9dc074faed6c8c"
+    },
+    {
+      "path": "../../../src/client/detail.js",
+      "sha256": "2c3d8c41d27f06a6bfe75c3042e28a12379c1edbce7cf584aa5e45f830bb89f8"
+    },
+    {
+      "path": "../../../src/client/detail-styles.js",
+      "sha256": "7548ffe8bc17f04467f441b5a5cbd86f6bcff0aeb8737ab18814c5793e3c6de3"
+    },
+    {
+      "path": "../../../src/client/canvas.js",
+      "sha256": "a7e7892e1a119738dc8ee705d5fa45c8cb178309907b88a5c50b61ca252ce19f"
+    },
+    {
+      "path": "../../../src/client/canvas-styles.js",
+      "sha256": "288c2362d84955058c764419908d47bf934369fd76474d716730b522589a713b"
+    },
+    {
+      "path": "../../../src/client/execution.js",
+      "sha256": "f01086d425de7c2fedaf38f29450b8f963986a0f31bf759cf637ffb1b9d4f9f9"
+    },
+    {
+      "path": "../../../src/client/execution-styles.js",
+      "sha256": "219eac803da3a9e6f2b25e0b63d45a22d601e0b76a20a754462509f3a3f95c44"
+    },
+    {
+      "path": "../../../src/client/native-chat.js",
+      "sha256": "d71917cda733d0551c484dc34da5405f1562910c1e29e2ff30035048f5f9287d"
+    },
+    {
+      "path": "../../../src/client/model.js",
+      "sha256": "2200f00cab71eece651c3400805be4032638882847ea86b8f559764de3629376"
+    },
+    {
+      "path": "../../../src/client/snapshots.js",
+      "sha256": "2441055aaca73b5141f384404e3b0b9b7820714ca90d900346018311b814adde"
+    }
+  ],
+  "comparison": "existing-system",
+  "requiredChecks": [
+    {
+      "id": "board",
+      "kind": "visual"
+    },
+    {
+      "id": "list",
+      "kind": "interaction"
+    },
+    {
+      "id": "routing",
+      "kind": "interaction"
+    },
+    {
+      "id": "router",
+      "kind": "interaction"
+    },
+    {
+      "id": "question",
+      "kind": "interaction"
+    },
+    {
+      "id": "report",
+      "kind": "visual"
+    },
+    {
+      "id": "dark",
+      "kind": "visual"
+    },
+    {
+      "id": "compact",
+      "kind": "visual"
+    },
+    {
+      "id": "phone-board",
+      "kind": "visual"
+    },
+    {
+      "id": "phone-detail",
+      "kind": "visual"
+    }
+  ],
+  "checks": [
+    {
+      "id": "board",
+      "status": "pass",
+      "state": "四列：进行中、等待答复、待验收、已结束",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 1264,
+        "height": 805,
+        "panel": 984
+      },
+      "observed": "状态色、编号、标题、短摘要和页脚层次清晰。切换真实工作区后不出现其他工作区条目，内容区 984px 时没有横向溢出。",
+      "artifacts": [
+        {
+          "path": "v060-task-board.png",
+          "kind": "image",
+          "sha256": "b3622f37b2c7d1361b85b6fff7aebd0df189d240cd1b4051c632361f1961175c"
+        }
+      ]
+    },
+    {
+      "id": "list",
+      "status": "pass",
+      "state": "工单列表和等待答复预览",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 1264,
+        "height": 805,
+        "panel": 984
+      },
+      "observed": "预览保持列表同屏；关闭后焦点回原行，查询无结果后可清除。",
+      "steps": [
+        "聚焦任务看板页签，按右方向键切到工单列表。",
+        "打开等待答复工单的快速预览，检查预览标题获焦。",
+        "按 Escape，检查焦点回到原行。输入不存在的工单名再清除搜索。"
+      ],
+      "artifacts": [
+        {
+          "path": "v060-ticket-list.png",
+          "kind": "image",
+          "sha256": "c6970659ba82cddf550d0213d074c5863a302514031f25af06c68d8b1e5d74ba"
+        }
+      ]
+    },
+    {
+      "id": "routing",
+      "status": "pass",
+      "state": "实际 Worker 正在运行",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 1264,
+        "height": 805,
+        "panel": 984
+      },
+      "observed": "选择器与事件详情并排；时间、角色与事件均来自真实记录，原生 Worker 在进行中。点暂停后状态仍为运行中，模拟减少动态时不展示动画按钮。",
+      "steps": [
+        "在已安装制品的真实 Router 派单后等待 Worker 活跃。",
+        "选择对应执行记录，确认真实运行状态。",
+        "点暂停，检查暂停标记，再启用减少动态偏好并确认动画操作隐藏。"
+      ],
+      "artifacts": [
+        {
+          "path": "v060-run-routing.png",
+          "kind": "image",
+          "sha256": "1822da5b3c09a96af1f60ce1cedb193eb380f2ffa2217a4e110f79474082c84c"
+        }
+      ]
+    },
+    {
+      "id": "router",
+      "status": "pass",
+      "state": "Router 会话工作区选项",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 1264,
+        "height": 805,
+        "panel": 984
+      },
+      "observed": "原生聊天入口始终在页头，工作区和前缀选项展开在按钮下方；没有工单提交控件。",
+      "steps": [
+        "打开页头 Router 会话，等待已注册工作区选项。",
+        "核对展开区域在按钮下方、宽度不超过视口，再关闭。"
+      ],
+      "artifacts": [
+        {
+          "path": "v060-router-handoff.png",
+          "kind": "image",
+          "sha256": "68a945dfd14b23b5aac57e8c524ee57d5c2c103ba42b7e4fb76f2eed6df09079"
+        }
+      ]
+    },
+    {
+      "id": "question",
+      "status": "pass",
+      "state": "等待答复及原生会话入口",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 1264,
+        "height": 805,
+        "panel": 984
+      },
+      "observed": "当前问题在正文首位，答复前缀准确回到其原生 Router，仅填草稿；回到工作台恢复同一工单。",
+      "steps": [
+        "打开等待答复工单，打开在 DSH 会话中答复。",
+        "核对 SA-ANSWER 草稿，打开原生会话查看草稿，不发送。",
+        "重新打开工作台确认原工单详情仍打开。"
+      ],
+      "artifacts": [
+        {
+          "path": "v060-question-detail.png",
+          "kind": "image",
+          "sha256": "936112bbf124c96af9d84ea59c8b465efa106369f10db3d8e34d8bf1cf3331f8"
+        }
+      ]
+    },
+    {
+      "id": "report",
+      "status": "pass",
+      "state": "报告待验收：浅色",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 1264,
+        "height": 805,
+        "panel": 984
+      },
+      "observed": "报告正文优先，事实及执行详情在安静的侧栏；未验收状态保持清晰。",
+      "artifacts": [
+        {
+          "path": "v060-report-detail.png",
+          "kind": "image",
+          "sha256": "08f72b42091d9c437b4ed8a3655fb7162446d2978db27ea6c2caafe5a1614ff5"
+        }
+      ]
+    },
+    {
+      "id": "dark",
+      "status": "pass",
+      "state": "报告待验收：深色",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 1264,
+        "height": 805,
+        "panel": 984
+      },
+      "observed": "通过浏览器模拟系统深色主题偏好，验证 DSH 主题变量使正文和侧栏正确切换为深色。",
+      "artifacts": [
+        {
+          "path": "v060-report-dark.png",
+          "kind": "image",
+          "sha256": "73f81beea69ab59365246e478eb21b6f83349daa79817b42b281fc9ffe63cafa"
+        }
+      ]
+    },
+    {
+      "id": "compact",
+      "status": "pass",
+      "state": "窄窗执行轨迹",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 680,
+        "height": 780,
+        "panel": 680
+      },
+      "observed": "680px 时轨迹导航换为原生选择框，保留真实事件表，页面无横向溢出。",
+      "artifacts": [
+        {
+          "path": "v060-routing-compact.png",
+          "kind": "image",
+          "sha256": "4315ec678a167cd1e48f61fc68215226d475c97ee4c4a74f7bc3364baecfec03"
+        }
+      ]
+    },
+    {
+      "id": "phone-board",
+      "status": "pass",
+      "state": "手机宽度看板",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 390,
+        "height": 844,
+        "panel": 390
+      },
+      "observed": "390px 时状态列纵向堆叠，操作入口及完整工单标题仍可达，页面无横向溢出。",
+      "artifacts": [
+        {
+          "path": "v060-board-mobile.png",
+          "kind": "image",
+          "sha256": "cf54c8abff847fe22dc81b540ed59777518d2c236b69c936d771ac860bd13bb8"
+        }
+      ]
+    },
+    {
+      "id": "phone-detail",
+      "status": "pass",
+      "state": "手机宽度等待答复详情",
+      "environment": {
+        "kind": "browser",
+        "name": "Google Chrome (isolated headless), DSH 0.2.2-rc.5",
+        "width": 390,
+        "height": 844,
+        "panel": 390
+      },
+      "observed": "390px 时优先显示问题和答复入口，属性不抢占正文宽度。",
+      "artifacts": [
+        {
+          "path": "v060-question-mobile.png",
+          "kind": "image",
+          "sha256": "a9801fc65a3b099b12b69d481a3ec1569fd429cbcf9506ece757e42e1fa6994a"
+        }
+      ]
+    }
+  ],
+  "unresolved": []
+}

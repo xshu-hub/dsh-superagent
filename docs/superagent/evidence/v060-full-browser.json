@@ -1,0 +1,81 @@
+{
+  "frames": [
+    {
+      "name": "v060-board-filtered",
+      "width": 1264,
+      "height": 805,
+      "panel": 984
+    },
+    {
+      "name": "v060-router-handoff",
+      "width": 1264,
+      "height": 805,
+      "panel": 984
+    },
+    {
+      "name": "v060-ticket-list",
+      "width": 1264,
+      "height": 805,
+      "panel": 984
+    },
+    {
+      "name": "v060-question-detail",
+      "width": 1264,
+      "height": 805,
+      "panel": 984
+    },
+    {
+      "name": "v060-report-detail",
+      "width": 1264,
+      "height": 805,
+      "panel": 984
+    },
+    {
+      "name": "v060-report-dark",
+      "width": 1264,
+      "height": 805,
+      "panel": 984
+    },
+    {
+      "name": "v060-routing-compact",
+      "width": 680,
+      "height": 780,
+      "panel": 680
+    },
+    {
+      "name": "v060-board-mobile",
+      "width": 390,
+      "height": 844,
+      "panel": 390
+    },
+    {
+      "name": "v060-question-mobile",
+      "width": 390,
+      "height": 844,
+      "panel": 390
+    }
+  ],
+  "results": {
+    "desktop horizontal sizing": [
+      984,
+      984,
+      1264,
+      1264
+    ],
+    "Router workspace options reflow below the fixed action": true,
+    "keyboard tabs, preview Escape focus restoration, and search recovery": true,
+    "exact reply handoff, no send, return restores detail": true,
+    "compact horizontal sizing": [
+      680,
+      680,
+      680,
+      680
+    ],
+    "mobile horizontal sizing": [
+      390,
+      390,
+      390,
+      390
+    ]
+  }
+}

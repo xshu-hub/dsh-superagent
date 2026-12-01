@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SuperAgent workbench",
+    "description": "Assign report tasks in DeepSeek Harness, follow up with the same worker, and review a specific candidate version. This release does not run commands or read or edit workspace files."
+  }
+}

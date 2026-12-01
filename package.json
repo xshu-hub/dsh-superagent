@@ -1,0 +1,38 @@
+{
+  "name": "@local/dsh-superagent",
+  "version": "0.6.0",
+  "description": "Native DeepSeek Harness Router and Worker coordination with a read-only task board and execution history.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": { "dsh": "0.2.2-rc.5", "node": ">=24" },
+  "exports": {
+    ".": "./src/host/index.js",
+    "./client": "./dist/client.js",
+    "./typert": "./src/remote/host.js",
+    "./remote": "./src/remote/client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": ["src", "dist/client.js", "cordis.patch.yml", "icon.svg", "locale", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-api-gateway", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar"]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test",
+    "check": "npm run build && npm test && npm pack --dry-run"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
+    "proper-lockfile": "4.1.2",
+    "zod": "4.6.6"
+  },
+  "devDependencies": { "esbuild": "0.25.12" }
+}

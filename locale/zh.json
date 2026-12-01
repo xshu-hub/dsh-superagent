@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SuperAgent 工作台",
+    "description": "在 DeepSeek Harness 中派发报告工单、向同一个 Worker 补充要求，并人工验收指定版本。首版不运行命令、不读取工作区文件，也不修改源文件。"
+  }
+}

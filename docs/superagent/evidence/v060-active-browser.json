@@ -1,0 +1,25 @@
+{
+  "frames": [
+    {
+      "name": "v060-task-board",
+      "width": 1264,
+      "height": 805,
+      "panel": 984
+    },
+    {
+      "name": "v060-run-routing",
+      "width": 1264,
+      "height": 805,
+      "panel": 984
+    }
+  ],
+  "results": {
+    "desktop horizontal sizing": [
+      984,
+      984,
+      1264,
+      1264
+    ],
+    "native live state, pause and reduced-motion control": true
+  }
+}

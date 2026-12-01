@@ -1,0 +1,3 @@
+- insert:
+    - id: superagent-workbench
+      name: '@local/dsh-superagent'
