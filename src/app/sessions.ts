@@ -19,6 +19,7 @@ import type { PromptVersion, Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import { MEMORY_GUIDE, type SessionMemory } from './session-memory.ts'
 
 export { ROUTER_PRESET }
 /** The agent preset Executor Sessions are created with, defined in `cordis.patch.yml`. */
@@ -26,6 +27,7 @@ export const WORKER_PRESET = 'dsh-superagent-worker'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
+  readonly memory?: SessionMemory
   readonly context: Context
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'delete' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose'>
@@ -94,6 +96,14 @@ export class Sessions {
   /** Subscribes to host agent and preset events so Router and Worker sessions are decorated synchronously before their first step. */
   install(): void {
     const ctx = this.ctx
+    ctx.on('agent/pre-step', async (packet, next) => {
+      const result = await next()
+      const binding = this.bindings.get(packet.agent)
+      if (result.kind === 'enter' && binding && !binding.subagent) {
+        for (const message of result.messages) this.host.memory?.capture(packet.agent, message, this.ticketOf(packet.agent))
+      }
+      return result
+    })
     for (const marker of this.host.store.keys(KV.sessions.queuedRelay)) {
       const relay = this.host.store.get(marker)
       if (relay && !this.host.effects.pending('relay', relay.requestId)) {
@@ -337,9 +347,18 @@ export class Sessions {
       const version = this.promptFor(agent, context?.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, role, current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}\n${host.memory ? MEMORY_GUIDE : ''}`
     }, ...(master ? { complete: true } : {}) }))
     const register = this.registerTool(agent, binding)
+    if (host.memory) {
+      const memory = host.memory
+      const item = memory.tool(agent, ticket)
+      register(item.name, item.description, item.schema, item.execute)
+      if (agent.ctx.systemPrompt.context) binding.disposers.push(agent.ctx.systemPrompt.context({
+        name: 'superagent-collaboration-memory', order: 9998, interpolate: false,
+        text: () => memory.context(agent, this.ticketOf(agent)),
+      }))
+    }
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
       const parent = scopeParentOf(agent)

@@ -15,6 +15,21 @@ The bundle defines two presets in `cordis.patch.yml`:
 
 Router conversations use the permissions selected in DSH. Workers run with `danger-full-access` as the operator's OS user. For stronger isolation, run the `superagent` profile under a dedicated OS user account.
 
+### User profile and project memory
+
+For a private, single-user web profile, set the plugin's `localMemoryOwner` to a stable, non-secret name to share collaboration preferences across its local web RPC chats.
+Leave it unset on shared profiles. Messages with a trusted principal use that identity. Other unidentified messages use only their own session.
+
+For example, add the following override to the single-user profile's `cordis.patch.yml` and restart the profile.
+
+```yaml
+- id: dsh-superagent
+  config:
+    localMemoryOwner: my-private-profile
+```
+
+In a Router chat or the Worker of an open ticket you can ask “记住我在架构讨论时优先用 agy”, “查看这个项目的回执约定和依据”, “更正这个项目的回执约定”, or “暂停学习这个项目的回执风格”. Name the project directory when managing a different workspace from a Router chat. Project defaults follow the same Git repository across its worktrees. A model request includes at most 12 effective preferences, prioritizing conditions that match the current task. Asking to list them also shows candidates and source references.
+
 ## Prerequisites
 
 - Node.js 22.19+ or 24+, npm, git 2.32+

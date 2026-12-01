@@ -11,6 +11,7 @@ export const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\])/
 const absolute = (description: string) => s.string().pattern(ABSOLUTE_PATH).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
+  localMemoryOwner: s.string().description('Single-user web profile owner for shared memory when local DSH web RPC messages omit a principal. Leave unset on shared profiles.'),
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories. Defaults to <profileDir>/dsh-superagent-state when omitted.'),
   promptMaxChars: s.number().min(LIMITS.promptMaxChars.min).max(LIMITS.promptMaxChars.max).step(1).default(100000)
     .description('Largest saved prompt configuration, in characters.').volatile(),
@@ -21,6 +22,7 @@ export const Config = s.object({
 })
 export type DeploymentConfig = ReturnType<typeof Config>
 export interface Machine {
+  localMemoryOwner?: string
   stateDir: string
   promptMaxChars: Volatile<number>
   admissionContextMaxPages: Volatile<number>
@@ -35,7 +37,8 @@ export function machineOf(config: DeploymentConfig, fallbackStateDir?: string): 
   const { promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs } = config
   const stateDir = config.stateDir || fallbackStateDir
   if (!stateDir || (!isAbsolute(stateDir) && !ABSOLUTE_PATH.test(stateDir))) throw new Error('stateDir must be an absolute path')
-  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs }
+  return { stateDir, promptMaxChars, admissionContextMaxPages, admissionContextTimeoutMs,
+    ...(config.localMemoryOwner?.trim() ? { localMemoryOwner: config.localMemoryOwner.trim() } : {}) }
 }
 
 /** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. */

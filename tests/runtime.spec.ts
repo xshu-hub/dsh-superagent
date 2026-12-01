@@ -519,6 +519,8 @@ it('refuses the Router Session a bash command that runs sleep and a long job wai
   }
   expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
   runtime.engine.stopTicket(ticket.id)
+  expect(guards.get(sessionId)!({ name: 'collaboration_memory', arguments: {} })).toMatch(/Ticket ended/)
+  expect(guards.get('grandchild-1')!({ name: 'collaboration_memory', arguments: {} })).toMatch(/Ticket ended/)
   expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
   expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
 })

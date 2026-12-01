@@ -95,6 +95,8 @@ The client bundle (`src/client/index.tsx`) registers only the **Superagent** sid
 | `src/app/passes.ts` | `Passes` periodic and on-demand scheduler |
 | `src/app/outbox.ts` | `Outbox` durable receipt writer and `reply` effect handler |
 | `src/app/notices.ts` | Router Session notices and worker report/follow-up relays |
+| `src/app/profile-memory.ts` | Scoped preferences, evidence, suppression and ordering in SQLite |
+| `src/app/session-memory.ts` | Human identity and workspace resolution, session context and shared memory tool |
 | `src/app/store.ts` | SQLite `Store` implementation and schema management |
 | `src/app/store-read.ts` | Read-only SQLite queries for Ticket views, timelines and search |
 | `src/app/effects.ts` | Durable SQLite `Effects` queue with coalescing, concurrency limits and backoff |
@@ -181,6 +183,7 @@ The client bundle (`src/client/index.tsx`) registers only the **Superagent** sid
 | `tests/http.spec.ts` | Loopback/origin guards, read-only `GET` enforcement and status codes |
 | `tests/views.spec.ts` | Ticket row, detail, search and `routerSessionId` view derivation |
 | `tests/timeline.spec.ts` | Cursor-paginated Thread timelines and Trigger neighbours |
+| `tests/profile-memory.spec.ts` | Memory provenance, isolation, correction, suppression and shared worktrees |
 | `tests/store.spec.ts` | SQLite repositories, generated columns, `KV` invariants and search |
 | `tests/prompts.spec.ts` | Built-in prompt assembly, template substitution and Session prompt versions |
 | `tests/cards.spec.ts` | Invariants required across built-in `prompts/*.md` files |
