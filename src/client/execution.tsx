@@ -1,8 +1,9 @@
 /** Execution status view (active Tickets and pause control) and Execution settings group (Executor capacity and workspace environment). */
-import { useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { TICKET_FILTERS, type TicketFilter } from '../app/api.ts'
 import { LIMITS } from '../limits.ts'
-import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
+import { usePoll, type SettingsView, type SourceView, type StateView, type TicketRow } from './api.ts'
+import { ExecutionBoard, TicketPeek } from './board.tsx'
 import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
@@ -16,6 +17,11 @@ export function ExecutionStatus({ filter: current, state, reload }: {
 }) {
   const { t, call, navigate } = usePanel()
   const [limit, setLimit] = useState(20)
+  const [view, setView] = useState<'list' | 'board'>('list')
+  const [peek, setPeek] = useState<TicketRow>()
+  const [boardItems, setBoardItems] = useState<TicketRow[]>([])
+  const peekOpener = useRef<HTMLButtonElement | null>(null)
+  const boardReload = useRef<(() => Promise<void>) | undefined>(undefined)
   const { data, error, reload: reloadTickets } = usePoll(() => call('GET tickets', { query: { state: current, limit } }), [current, limit])
   const { paused, load: { maxWorkers } } = state
   // Pausing uses its own block revision so toggling pause does not invalidate an open Execution settings draft.
@@ -24,29 +30,59 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     label: t('processingPaused') }
     : { tone: 'ongoing', label: t('executorRunning') }
   const action = paused ? 'resumeProcessing' : 'pauseProcessing'
+  const utilization = Math.min(100, Math.round((state.load.running / Math.max(1, maxWorkers)) * 100))
+  const activePeek = peek && (data?.items.find(item => item.id === peek.id) ?? boardItems.find(item => item.id === peek.id) ?? peek)
+  const closePeek = useCallback(() => {
+    setPeek(undefined)
+    peekOpener.current?.focus()
+  }, [])
+  const togglePeek = useCallback((ticket: TicketRow, opener: HTMLButtonElement) => {
+    if (peek?.id === ticket.id) { closePeek(); return }
+    peekOpener.current = opener
+    setPeek(ticket)
+  }, [peek?.id, closePeek])
+  const reloadAll = useCallback(async () => {
+    await reloadTickets()
+    if (boardReload.current) await boardReload.current()
+  }, [reloadTickets])
+  const listView = <>
+    {current === 'idle' && <Hint>{t('idleHint')}</Hint>}
+    <LoadState error={error} loading={!data} />
+    {data && (data.items.length ? <ul className="dt-list">{data.items.map(ticket => ticket.stage === 'person'
+      ? <TicketLine key={ticket.id} ticket={ticket} question onChanged={reloadAll} peeked={activePeek?.id === ticket.id}
+        onPeek={opener => togglePeek(ticket, opener)} />
+      : <TicketLine key={ticket.id} ticket={ticket} peeked={activePeek?.id === ticket.id}
+        onPeek={opener => togglePeek(ticket, opener)} />)}</ul> : <Hint>{t('none')}</Hint>)}
+    {data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 20)} />}
+  </>
   return <>
     <StatusHead hint={t('executionStatusIntro')} settings="execution" />
-    <div className="dt-row-meta dt-status-line">
+    <div className="dt-row-meta dt-status-line dt-exec-bar">
       <span className="dt-status-text" data-state={status.tone}>{status.label}</span>
       {!state.setup.problem && <>
-        <LabelValue label={t('executingLabel')}
-          value={`${state.load.running} / ${maxWorkers}`} /><LabelValue label={t('queuedLabel')} value={state.load.queued} />
+        <LabelValue label={t('executingLabel')} value={`${state.load.running} / ${maxWorkers}`} />
+        <span className="dt-meter" aria-hidden="true"><span className="dt-meter-fill" style={{ width: `${utilization}%` }} /></span>
+        <LabelValue label={t('queuedLabel')} value={state.load.queued} />
       </>}
       <ConfirmButton variant="outline" icon={paused ? 'play' : 'pause'} label={t(action)} title={t(action)} message={t(paused
         ? 'resumeProcessingConfirm' : 'pauseProcessingConfirm')}
         onConfirm={pause} />
     </div>
     <div className="dt-filters">
-      {TICKET_FILTERS.map(value => <Pill key={value} active={current === value}
-        onClick={() => { setLimit(20); navigate({ page: 'execution', query: value === 'open' ? {} : { filter: value } },
+      {TICKET_FILTERS.map(value => <Pill key={value} active={view === 'list' && current === value}
+        onClick={() => { setView('list'); setLimit(20); navigate({ page: 'execution', query: value === 'open' ? {} : { filter: value } },
           true) }}>{t(`ticketFilter.${value}`)}</Pill>)}
+      <span className="dt-view-switch">
+        <Pill active={view === 'list'} icon={<Icon name="list" size={13} />} onClick={() => setView('list')}>{t('viewList')}</Pill>
+        <Pill active={view === 'board'} icon={<Icon name="board" size={13} />} onClick={() => setView('board')}>{t('viewBoard')}</Pill>
+      </span>
     </div>
-    {current === 'idle' && <Hint>{t('idleHint')}</Hint>}
-    <LoadState error={error} loading={!data} />
-    {data && (data.items.length ? <ul className="dt-list">{data.items.map(ticket => ticket.stage === 'person'
-      ? <TicketLine key={ticket.id} ticket={ticket} question
-        onChanged={reloadTickets} /> : <TicketLine key={ticket.id} ticket={ticket} />)}</ul> : <Hint>{t('none')}</Hint>)}
-    {data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 20)} />}
+    <div className={activePeek ? 'dt-split' : undefined}>
+      <div>{view === 'board'
+        ? <ExecutionBoard peekId={activePeek?.id} onPeek={togglePeek} onItems={setBoardItems} reloadRef={boardReload} />
+        : listView}</div>
+      {activePeek && <TicketPeek ticket={activePeek} onClose={closePeek} onChanged={reloadAll} />}
+    </div>
   </>
 }
 

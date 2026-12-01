@@ -97,6 +97,7 @@ const TEXT = {
   executorWaitingSetup: ['执行器等待部署检查', 'Executor waiting for the deployment check'],
   // Header, search, and tabs
   panel: ['Superagent', 'Superagent'],
+  quickChat: ['发起对话', 'Start chat'],
   openMaster: ['打开主 Session', 'Open main Session'],
   pagesLabel: ['dsh-superagent 页面', 'dsh-superagent pages'],
   searchPlaceholder: ['搜索工单、线程、触发或链接', 'Search Tickets, Threads, Triggers or links'],
@@ -391,6 +392,13 @@ const TEXT = {
   'ticketFilter.working': ['执行中', 'Working'],
   'ticketFilter.idle': ['等待新触发', 'Waiting for a Trigger'],
   'ticketFilter.ended': ['已结束', 'Ended'],
+  viewList: ['列表', 'List'],
+  viewBoard: ['看板', 'Board'],
+  peekTicket: ['预览工单：{title}', 'Preview Ticket: {title}'],
+  openFullTicket: ['打开完整工单', 'Open full Ticket'],
+  boardEmpty: ['暂无工单', 'No Tickets'],
+  peekSummary: ['最新进展', 'Latest report'],
+  peekNoSummary: ['执行器尚未提交摘要报告。', 'No report summary from the Executor yet.'],
   // Settings, drafts, and configuration history
   policyVersionUnrecorded: ['最近的保存记录里没有策略版本 {version}：它来自更早的保存、首次启动时的设置或更早的数据。', 'The recent saves do not include Policy version {version}: an older save, the settings at the first start, or older data made it.'],
   defaultModel: ['DSH 当前默认：{model}', 'DSH default: {model}'],

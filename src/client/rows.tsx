@@ -7,19 +7,26 @@ import { usePanel } from './provider.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel } from './text.ts'
 import { ActionLink, ConfirmButton, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
 
-export function TicketLine({ ticket, question, onChanged, context }: {
+export function TicketLine({ ticket, question, onChanged, context, peeked, onPeek }: {
   ticket: TicketRow; question?: boolean; onChanged?: () => Promise<void>; context?: boolean
+  peeked?: boolean; onPeek?: (opener: HTMLButtonElement) => void
 }) {
   const { t, call, navigate } = usePanel()
   const status = ticketMark(t, ticket)
   const after = async (request: Promise<unknown>) => { await request; await onChanged?.() }
   const note = question && ticket.note && { ...ticket.note, text: readableMarkers(t, ticket.note.text) }
   const answer = ticket.reply && ticket.stage === 'person' && ticket.action === 'answer' ? ticket.reply : undefined
-  return <li className="dt-row dt-link dt-ticket" data-state={question ? status.dot : undefined}>
+  return <li className="dt-row dt-link dt-ticket" data-state={question ? status.dot : undefined} data-peeked={peeked || undefined}>
     <div className="dt-ticket-stage"><StageMark state={status.dot} icon={status.icon} label={status.label} /></div>
     <div className="dt-ticket-body">
-      <div className="dt-row-title"><button type="button" className="dt-open" onClick={() => navigate({ page: 'execution',
-        id: ticket.id })}>{ticket.title}</button></div>
+      <div className="dt-row-title">
+        <button type="button" className="dt-open" onClick={() => navigate({ page: 'execution', id: ticket.id })}>{ticket.title}</button>
+        {onPeek && <span className="dt-row-actions">
+          <button type="button" className="dt-peek-btn" aria-label={t('peekTicket', { title: ticket.title })}
+            aria-expanded={!!peeked} title={t('peekTicket', { title: ticket.title })}
+            onClick={event => onPeek(event.currentTarget)}><Icon name="panel" size={14} /></button>
+        </span>}
+      </div>
       <div className="dt-row-meta dt-ticket-meta">
         {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
         {context && <ContextTag />}
@@ -101,7 +108,7 @@ export function DecisionLine({ decision }: { decision: DecisionRow }) {
   </li>
 }
 
-function ThreadChip({ thread }: { thread: Pick<ThreadFacts, 'source' | 'facts' | 'url' | 'title'> }) {
+export function ThreadChip({ thread }: { thread: Pick<ThreadFacts, 'source' | 'facts' | 'url' | 'title'> }) {
   const { t } = usePanel()
   const cells = <>
     <span className="dt-chip-source">{valueLabel(t, 'source', thread.source)}</span>

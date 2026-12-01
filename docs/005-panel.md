@@ -17,10 +17,10 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Tab | Shows |
 | --- | --- |
 | Overview | Tickets needing action, system problems, activity counts for the last 24 hours, and Executor load. Each block links to its detailed page |
-| Source | Source state, setup problems and non-zero counts. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
+| Source | Source state, setup problems and non-zero counts, plus starting a new DSH Superagent conversation directly. Filtered Triggers and dropped messages cover the same 24-hour window as Overview |
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
-| Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
+| Execution | Executor state with slot capacity indicator, Pause processing, and Tickets in either List view (filtered by Open, Pending, Working, Waiting for a Trigger or Ended) or 4-column stage Board view (`Pending`, `Working`, `Waiting for a Trigger`, `Ended`), plus a split-pane Ticket peek inspector. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
 | Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
 
 ### Reading individual records

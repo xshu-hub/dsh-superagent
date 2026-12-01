@@ -44,6 +44,10 @@ const ICON_PATHS = {
   running: 'M12 3a9 9 0 1 0 9 9',
   blocked: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM5.6 5.6l12.8 12.8',
   queue: 'M4 6h16M4 12h16M4 18h10',
+  board: 'M4 5h4v14H4zM10 5h4v10h-4zM16 5h4v12h-4z',
+  list: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
+  panel: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM15 5v14',
+  spark: 'M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z',
 } as const satisfies Record<string, string>
 export type IconName = keyof typeof ICON_PATHS
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
@@ -64,9 +68,9 @@ export function Tag({ tone = 'outline', title, children }: { tone?: TagTone; tit
   return <span className="dt-tag" data-tone={tone} title={title}>{children}</span>
 }
 
-export function Pill({ active, onClick, children }: { active: boolean; onClick: () => void; children: ReactNode }) {
+export function Pill({ active, icon, onClick, children }: { active: boolean; icon?: ReactNode; onClick: () => void; children: ReactNode }) {
   return <button type="button" className={cx('dt-pill', active && 'dt-pill-active')} aria-pressed={active}
-    onClick={onClick}>{children}</button>
+    onClick={onClick}>{icon}{children}</button>
 }
 
 function walk<V extends string>(event: KeyboardEvent, values: readonly V[], value: V, onChange: (next: V) => void) {
