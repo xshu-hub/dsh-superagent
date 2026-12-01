@@ -1,14 +1,12 @@
 # Third-party notices
 
-The domain implementation uses a small JavaScript adaptation of concepts and code from the DeepSeek Harness Team's official SuperAgent research prototype, upstream revision `8c32a9dc5d72c033816c6a8110b37f40cf94fba4`. Sources: `src/core/ids.ts` (stable content ID), `src/app/store.ts` (SQLite JSON aggregates and transaction/savepoint pattern), `src/app/effects.ts` (transactional persistent effects and ordered stale-safe settlement). The report-only state transition in `src/domain/index.js` also draws on the upstream `src/core/assignments.ts` and `src/core/tickets.ts`.
-
-This is not the full upstream Engine/Store/Effects runtime. The P0 domain is a manual-dispatch, report-only slice, with a new SQLite schema, one protected assignment per ticket, immutable effect IDs, durable dispatch claims and explicit human acceptance. It does not carry the upstream connector, deployment, channel or source-specific completion logic, and does not migrate upstream state. Execution, scheduling and authorization belong to the DSH Host integration; no upstream timer or background dispatcher is embedded.
+This project builds directly on the DeepSeek Harness Team's official SuperAgent research prototype (`https://github.com/deepseek-ai/dsh-superagent-prototype`), upstream revision `8c32a9dc5d72c033816c6a8110b37f40cf94fba4` (MIT License). The 0.6.0 workbench baseline is preserved on the `baseline-0.6.0` git tag and in `docs/history/superagent-0.x/`.
 
 ## MIT License
 
-The following MIT terms apply to the upstream code noted above and the following libraries included in the browser artifact:
+The following MIT terms apply to the upstream code and bundled libraries:
 
-- SuperAgent research prototype — Copyright (c) 2026 DeepSeek Harness Team
+- SuperAgent research prototype (`dsh-superagent-prototype`) — Copyright (c) 2026 DeepSeek Harness Team
 - Zod 4.6.6 — Copyright (c) 2025 Colin McDonnell
 - Typert protocol 0.2.2-rc.5 (`remote-info`) — Copyright (c) 2026 DeepSeek
 
