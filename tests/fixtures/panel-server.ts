@@ -15,6 +15,7 @@ import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, Source
 import { SETUP_FIELDS } from '../../src/deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema } from '../../src/policy.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
+import { dshKind } from '../../src/sources/dsh.ts'
 import { feishuChannel } from '../../src/sources/feishu-trigger.ts'
 import { feishuKind } from '../../src/sources/feishu.ts'
 import type { Health } from '../../src/sources/host.ts'
@@ -77,7 +78,7 @@ export const droppedReply = (id: string, hoursAgo: number, source: 'feishu' | 'd
 const dayAgo = () => new Date(Date.now() - 86_400_000).toISOString()
 export const problemOf = (code: SetupCode, values: Record<string, string> = {}) => new SetupError(code, values).problem
 // The kinds' configurations differ, and the fake reads them only as the records the views carry.
-const KINDS = [feishuKind] as unknown as SourceKind[]
+const KINDS = [dshKind, feishuKind] as unknown as SourceKind[]
 export const MACHINE = { stateDir: '/srv/dsh-superagent', promptMaxChars: 100000, admissionContextMaxPages: 10,
   admissionContextTimeoutMs: 15000 }
 
@@ -228,9 +229,11 @@ function threadPage(key: string, { before, around }: { before?: string; around?:
 }
 function initial(): PanelServer {
   const settings = SettingsSchema.parse({
-    policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' } },
+    policy: { sources: { dsh: { allowed: [{ id: 'local', name: 'Local' }] },
+      feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: 'oc_team' } },
       rules: [{ id: 'copy', name: '文案修改', enabled: true, instruction: '修正明确的文案错误' }] },
-    sources: { feishu: { enabled: true, config: { cli: 'lark-bot', chats: [{ chatId: 'oc_team', listen: 'mentions' }],
+    sources: { dsh: { enabled: true, config: {} },
+      feishu: { enabled: true, config: { cli: 'lark-bot', chats: [{ chatId: 'oc_team', listen: 'mentions' }],
       directMessages: true } } },
     executor: { blockedCommands: ['personal-tool'] },
   })
@@ -298,6 +301,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     const added = Object.values(server.joining ?? {}); server.joined = { ...server.joined, ...server.joining }; server.joining = undefined
     return { added }
   } },
+  'POST sources/dsh/conversations': { body: true, answer: () => ({ sessionId: 'dsh-chat-new' }) },
   'GET threads': { query: ['filter', 'offset', 'limit'], answer: () => page(server.threads) },
   'GET threads/:key': { query: ['limit', 'before', 'around'], answer: ({ params, query }) => {
     const found = server.threadPages(params.key, query)

@@ -53,6 +53,7 @@ export interface HttpHost {
   checkSetup(): void
   requestPass(): void
   models(): Promise<ModelCatalog>
+  createDshConversation(input?: { workspaceId?: string; cwd?: string }): Promise<{ sessionId: string }>
 }
 /**
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
@@ -147,6 +148,10 @@ const PromptsQuery = z.object({ revision: count.optional(), offset: count.defaul
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+const DshConversationRequest = z.object({
+  workspaceId: z.string().trim().min(1).optional(),
+  cwd: z.string().trim().min(1).optional(),
+}).strict()
 
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
@@ -160,6 +165,10 @@ function routes(runtime: HttpHost): Routes {
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
     'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
     'POST sources/:id/labels': ({ params }) => runtime.settings.refreshLabels(params.id),
+    'POST sources/dsh/conversations': async ({ body }) => {
+      const request = DshConversationRequest.parse(await body())
+      return runtime.createDshConversation(request)
+    },
     'GET threads': ({ query }) => {
       const { filter, offset, limit } = ThreadsQuery.parse(query)
       return threadList(views(runtime), filter, offset, limit)

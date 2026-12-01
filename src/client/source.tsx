@@ -2,10 +2,10 @@
 import { useEffect, useState } from 'react'
 import type { FieldSpec } from '../sources/kind.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
-import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
+import { Button, DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { sourceMark } from './marks.ts'
-import { usePanel, usePanelData } from './provider.tsx'
+import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
@@ -93,9 +93,13 @@ function DroppedReplies({ items }: { items: DroppedReply[] }) {
   </DisclosureRow>
 }
 function SourceRow({ source }: { source: SourceStatusRow }) {
-  const { t, navigate } = usePanel()
+  const { t, call, navigate, openSession } = usePanel()
   const { setup } = usePanelData()
   const [filteredOpen, setFilteredOpen] = useState(false)
+  const startChat = useAction(async () => {
+    const { sessionId } = await call('POST sources/dsh/conversations', { body: {} })
+    await openSession(sessionId)
+  })
   const { problem, dropped } = source
   const { dot, label: state } = sourceMark(t, source.state)
   const { received, filtered, lastAt } = source.stats
@@ -135,6 +139,10 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
       </DisclosureRow>}
       {dropped.length > 0 && <DroppedReplies items={dropped} />}
     </div>
+    {source.id === 'dsh' && source.installed && source.enabled && <div className="dt-row-actions">
+      <Button variant="outline" size="sm" icon={<Icon name="message" />} disabled={startChat.busy}
+        onClick={() => { void startChat.run() }}>{t('newDshConversation')}</Button>
+    </div>}
   </li>
 }
 

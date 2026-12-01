@@ -139,6 +139,7 @@ it('lists the unavailable Evals one by one, without the health entry that counts
 })
 
 it('says when no Source is on, an Eval is past its deadline or a message keeps failing, each with the way to it', async () => {
+  server.settings.sources.dsh = { ...server.settings.sources.dsh!, enabled: false }
   server.settings.sources.feishu = { ...server.settings.sources.feishu!, enabled: false }
   server.threads = [threadSummary({ key: 'feishu:oc_9:om_9', title: '#9 迟迟未决', stage: 'evaluating',
     evaluating: { id: 'v9', triggers: 1, strength: 'inferred', startedAt: '2026-08-31T23:58:00Z', deadline: '2026-09-01T00:00:00Z' } })]

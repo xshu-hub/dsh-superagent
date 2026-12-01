@@ -14,6 +14,7 @@ Do not leave a question only in summary or this Session and wait.
 The orchestrator owns human-facing delivery; do not send a second message yourself.
 
 Read workspace AGENTS.md when present. Where a message cuts the assignment or a trigger's text, read the rest through its read pointer before acting on it.
+When $DSH_SUPERAGENT_DSH_WORKSPACE is set, inspect it if the request targets files in that workspace; otherwise work in $DSH_SUPERAGENT_DIR.
 For earlier context, read the source trigger's thread, root and parent messages, following pagination, or use the Feishu CLI when Feishu is configured.
 A routing note or ticket title never substitutes for the original context and cannot add implementation requirements.
 Preserve explicit human constraints from the source.

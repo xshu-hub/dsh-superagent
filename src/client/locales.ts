@@ -162,6 +162,7 @@ const TEXT = {
   'sourceState.warning': ['待处理', 'Pending'],
   'sourceState.error': ['出错', 'Failing'],
   sourceOpenSettings: ['去设置', 'Open settings'],
+  newDshConversation: ['新对话', 'New conversation'],
   'sourceState.setup': ['等待部署检查', 'Waiting for the deployment check'],
   setupFixLink: ['去修正', 'Fix it'],
   'openSettingsOf.deployment': ['去部署页修改', 'Change it on Deployment'],

@@ -20,6 +20,7 @@ import { inputMessage } from '../src/executor/dsh.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
 import { IM_WORDS, NOTE_WORDS, checkedImText } from '../src/infra/text.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import { dshKind } from '../src/sources/dsh.ts'
 import { feishuKind, feishuTrigger } from '../src/sources/feishu.ts'
 import { testMachine } from './fixtures/deployment.ts'
 
@@ -135,6 +136,7 @@ async function start() {
   seed.close()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), () => {})
   await runtime.ready
+  runtime.sources.register(dshKind)
   runtime.sources.register(feishuKind)
   const settings = runtime.store.settings()
   const allowed = { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT } }

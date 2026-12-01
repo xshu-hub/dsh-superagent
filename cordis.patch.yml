@@ -3,6 +3,9 @@
 - insert:
     - id: dsh-superagent
       name: '@local/dsh-superagent'
+    # Built-in DSH internal conversation Source; receives messages from Sessions using the Superagent Chat preset.
+    - id: dsh-superagent-dsh
+      name: '@local/dsh-superagent/dsh-watch'
     # Optional Feishu Source; requires configuring a bot CLI after enabling.
     - id: dsh-superagent-feishu
       name: '@local/dsh-superagent/feishu-watch'
@@ -188,3 +191,15 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+    # The agent preset for DSH internal Superagent conversations (CHAT_PRESET in src/sources/dsh.ts).
+    # Messages sent in a Session running this preset are intercepted by dsh-superagent-dsh as Triggers instead of invoking an LLM directly.
+    - id: dsh-superagent-chat-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-superagent-chat
+        name: Superagent 对话
+        description: 直接在 DSH 中向 Superagent 发起任务与跟进，由主 Session 路由给执行器并回复到本对话。
+        order: 92
+        plugins:
+          - id: tool-executor
+            name: '@deepseek-ai/dsh-tool-executor-native'

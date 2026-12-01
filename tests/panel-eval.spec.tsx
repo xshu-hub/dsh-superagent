@@ -34,11 +34,13 @@ it('keeps a Policy draft across remounts, and merges another save into it sender
   await mount()
   await click(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
-  expect(all('.dt-subtab')).toEqual([])
+  expect(all('.dt-subtab').map(item => item.textContent)).toEqual(['DSH 对话', '飞书'])
+  await click(find('飞书', '.dt-subtab'))
   await addUser()
   expect(text()).toContain(zh.draftKept)
   await remount()
   expect(text()).toContain(zh.draftRestored)
+  await click(find('飞书', '.dt-subtab'))
   expect(all('.dt-part .dt-rows-item')).toHaveLength(2)
   // Someone else renames a rule and allows another sender meanwhile: the draft keeps its own sender and takes both of theirs.
   const { policy } = server.settings
@@ -64,6 +66,9 @@ it('keeps the Policy to its rules and each Source\'s part, in that Source\'s own
   // Auto-merge and its threshold are prompt text, and no Source's settings sit in the Policy core.
   for (const gone of ['自动合并', '行数阈值', '成员', '计入策略版本']) expect(text()).not.toContain(gone)
   expect(all('.dt-lv').map(item => item.textContent)[0]).toBe('策略版本 abcdef12')
+  expect(text()).toContain('能发起工作的 DSH 用户')
+  expect(all('.dt-part .dt-rows-item .dt-row-label').map(label => label.textContent)).toEqual(['local'])
+  await click(find('飞书', '.dt-subtab'))
   expect(text()).toContain('名单内的人 @ 机器人或私聊机器人，总是明确的请求')
   expect(text()).toContain('能发起工作的飞书用户')
   expect(all('.dt-part .dt-rows-item .dt-row-label').map(label => label.textContent)).toEqual(['ou_alice'])
@@ -85,6 +90,7 @@ it('syncs a Source\'s list from where the Source keeps it, but not while a Polic
   await mount()
   await click(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
+  await click(find('飞书', '.dt-subtab'))
   expect([...all('.dt-part select')[0]!.querySelectorAll('option')].map(option => option.textContent)).toEqual(['不同步', '另一个群', '团队群'])
   await click(find('立即同步', '.dt-part button'))
   expect(server.requests.some(request => request.path === 'policy-sync/feishu' && request.method === 'POST')).toBe(true)
@@ -138,6 +144,7 @@ it('sets the Feishu admission table per receiving scope, offering only the cells
   await mount()
   await click(tab(zh['tab.settings']))
   await click(find(zh['term.eval'], '.dt-settings-link'))
+  await click(find('飞书', '.dt-subtab'))
   const rows = all('.dt-admission tbody tr').map(row => [row.querySelector('.dt-admission-scope')!.firstChild?.textContent,
     row.querySelectorAll('select').length])
   // Chats receiving every message have all three cells; @-only chats only the mention cell; other chats nothing while not received.
@@ -158,6 +165,7 @@ it('lists each Source\'s bots next to its people and saves them', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
   await click(find(zh['term.eval'], '.dt-settings-link'))
+  await click(find('飞书', '.dt-subtab'))
   const lists = () => all('.dt-part > .dt-field .dt-subhead .dt-field-head').map(head => head.firstChild?.textContent)
   const list = (label: string) => all('.dt-part > .dt-field').find(item => item.textContent?.startsWith(label))!
   const add = async (label: string) => {

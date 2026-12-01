@@ -106,6 +106,21 @@ export class Settings {
   /** Returns the current validated settings from `Store`. */
   current(): SettingsValue { return this.host.store.settings() }
   /**
+   * Seeds a newly registered Source kind's default policy allowlist before the operator has ever saved the `policy` block.
+   * Leaves `blockRevision('policy')` unchanged so open panel drafts do not conflict, and never re-seeds once `policy` was saved.
+   */
+  seedPolicyDefault(id: string): void {
+    const { store, sources } = this.host
+    if (!sources.kind(id)?.policy || store.blockRevision('policy') !== 0) return
+    const current = store.settings()
+    if (id in current.policy.sources) return
+    const part = sources.policyPart(id, current)
+    if (!part || part.allowed.length === 0) return
+    const next = SettingsSchema.parse({ ...current, policy: { ...current.policy, sources: { ...current.policy.sources, [id]: part } } })
+    const before = policyVersion(current), after = policyVersion(next)
+    store.saveSettings(next, { source: 'internal', policyVersion: after, policyChanged: before !== after, notified: [] })
+  }
+  /**
    * Returns an overview of all settings blocks with their current block revisions: full values for `pause`, `eval`, and
    * `executor`; rule summaries and allowed-sender counts for `policy`; and instance status switches for `sources` (with `read: 'settings/<block>'` paths for full block reads).
    */

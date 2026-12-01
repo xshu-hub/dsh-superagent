@@ -11,8 +11,9 @@ it('shows each Source\'s state on the Source status and opens its settings from 
   await mount()
   await click(zh['tab.source'])
   expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh.statusTitle)
-  expect(all('.dt-form > .dt-list > .dt-row .dt-row-name').map(title => title.textContent)).toEqual(['飞书'])
-  expect(all('.dt-form > .dt-list > .dt-row')[0]!.querySelector('.dt-row-meta')?.textContent).toBe('24 小时到达 12被过滤 2最近 ' + document.querySelector('.dt-row-meta time, .dt-row-meta .dt-lv:last-child .dt-lv-value')?.textContent)
+  expect(all('.dt-form > .dt-list > .dt-row .dt-row-name').map(title => title.textContent)).toEqual(['DSH 对话', '飞书'])
+  const feishuRow = all('.dt-form > .dt-list > .dt-row')[1]!
+  expect(feishuRow.querySelector('.dt-row-meta')?.textContent).toBe('24 小时到达 12被过滤 2最近 ' + feishuRow.querySelector('.dt-row-meta time, .dt-row-meta .dt-lv:last-child .dt-lv-value')?.textContent)
   expect(text()).toContain(zh['sourceState.error'])
   expect(text()).toContain('socket closed')
   expect(all('.dt-card')).toHaveLength(0)
@@ -22,7 +23,17 @@ it('shows each Source\'s state on the Source status and opens its settings from 
   await click(zh.sourceOpenSettings)
   expect(tab(zh['tab.settings']).getAttribute('aria-selected')).toBe('true')
   expect(document.querySelector('.dt-settings-link[aria-current="page"]')?.textContent).toBe(zh['term.source'])
-  expect(all('.dt-card')[0]!.textContent).toContain(zh['setup.feishuNoApp'])
+  expect(document.getElementById('dt-source-feishu')!.textContent).toContain(zh['setup.feishuNoApp'])
+})
+
+it('starts a new DSH Superagent Chat conversation from the DSH Source row and opens the created Session', async () => {
+  await mount()
+  await click(zh['tab.source'])
+  await click(zh.newDshConversation)
+  expect(server.requests.find(request => request.path === 'sources/dsh/conversations')).toEqual({
+    path: 'sources/dsh/conversations', method: 'POST', body: {},
+  })
+  expect(server.opened).toEqual(['dsh-chat-new'])
 })
 
 it('folds more than six chats into a line of their names', async () => {
@@ -31,7 +42,7 @@ it('folds more than six chats into a line of their names', async () => {
   await mount()
   await click(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
-  const summary = all('.dt-card')[0]!.querySelector('.dt-rows-summary')!
+  const summary = document.getElementById('dt-source-feishu')!.querySelector('.dt-rows-summary')!
   expect(summary.textContent).toBe(['团队群', 'oc_c1', 'oc_c2', 'oc_c3', 'oc_c4', 'oc_c5', 'oc_c6'].join('、'))
 })
 
@@ -39,7 +50,7 @@ it('rereads the chats the bot has joined on request and says which are new, keep
   await mount()
   await click(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
-  const feishu = () => all('.dt-card')[0]!
+  const feishu = () => document.getElementById('dt-source-feishu')!
   const button = () => [...feishu().querySelectorAll('button')].find(item => item.textContent === '刷新群列表')!
   await click([...feishu().querySelectorAll('button')].find(item => item.textContent === '添加')!)
   server.joining = { oc_new: '新群' }
@@ -62,8 +73,8 @@ it('renders each Source\'s settings from its kind\'s fields and saves one Source
   await click(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   const cards = all('.dt-card')
-  expect(cards.map(card => card.querySelector('.dt-row-title')?.firstChild?.textContent)).toEqual(['飞书'])
-  const feishu = cards[0]!
+  expect(cards.map(card => card.querySelector('.dt-row-title')?.firstChild?.textContent)).toEqual(['DSH 对话', '飞书'])
+  const feishu = cards[1]!
   expect(feishu.textContent).toContain('接收的群')
   await click([...feishu.querySelectorAll('button')].find(button => button.textContent === '添加')!)
   const rows = feishu.querySelectorAll('.dt-rows-item')
@@ -93,7 +104,7 @@ it('renders each Source\'s settings from its kind\'s fields and saves one Source
 it('shows the bot CLI fact, and keeps a saved CLI on screen while dsh-superagent restarts', async () => {
   await mount()
   await click(tab(zh['tab.settings']))
-  const feishu = all('.dt-card')[0]!
+  const feishu = document.getElementById('dt-source-feishu')!
   expect(feishu.textContent).toContain('当前机器人 Widgets Bot')
   // A fact describes the saved value, so an edited CLI shows none until it is saved.
   await type(field<HTMLInputElement>('机器人的 lark-cli'), 'lark-other')
@@ -136,7 +147,7 @@ it('shows a failed Feishu bot check as a problem of the Feishu Source only, with
   expect(text()).toContain(zh.problemSetupFeishu)
   expect(text()).not.toContain('飞书 来源异常')
   await click(find(zh.problemSetupFeishu, 'button, a, [role="button"]'))
-  const feishu = all('.dt-card')[0]!
+  const feishu = document.getElementById('dt-source-feishu')!
   expect(scroll.mock.contexts).toContain(feishu)
   delete (Element.prototype as Partial<Element>).scrollIntoView
   expect(feishu.textContent).toContain('部署检查未通过：应用 cli_bot 的机器人身份状态是 missing；用 lark-cli 配置应用密钥。')
@@ -148,7 +159,7 @@ it('shows a failed Feishu bot check as a problem of the Feishu Source only, with
   expect(server.requests.some(request => request.path === 'setup/check')).toBe(true)
   await click(tab(zh['tab.source']))
   // The Source's state carries the problem once, not again as its health.
-  expect(all('.dt-form > .dt-list > .dt-row')[0]!.textContent?.match(/cli_bot 的机器人身份状态是 missing/g)).toHaveLength(1)
+  expect(all('.dt-form > .dt-list > .dt-row')[1]!.textContent?.match(/cli_bot 的机器人身份状态是 missing/g)).toHaveLength(1)
 })
 
 it('leaves Feishu out of prompt previews when no Feishu bot is configured', async () => {
@@ -165,7 +176,7 @@ it('shows the Sources waiting for the deployment check', async () => {
   await mount()
   await click(zh['tab.source'])
   const rows = all('.dt-form > .dt-list > .dt-row')
-  expect(rows.map(row => row.querySelector('.dt-status-text')?.textContent)).toEqual(['等待部署检查'])
+  expect(rows.map(row => row.querySelector('.dt-status-text')?.textContent)).toEqual(['等待部署检查', '等待部署检查'])
   expect(text()).not.toContain('Waiting for setup')
   expect(text()).toContain(zh['setup.gitTooOld'])
 })
@@ -185,7 +196,7 @@ it('shows a refused Source save with the output of the tool that failed on its o
   await mount()
   await click(zh['tab.source'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
-  const feishu = all('.dt-card')[0]!
+  const feishu = document.getElementById('dt-source-feishu')!
   await type(field<HTMLInputElement>('机器人的 lark-cli'), 'lark-broken')
   await act(async () => { feishu.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
   expect(feishu.querySelector('.dt-savebar [role="alert"]')?.textContent).toBe('机器人的 lark-cli 不可用。\nlark-cli: app secret missing')
@@ -213,7 +224,7 @@ it('lists the messages a Source did not send in the last day under it, newest fi
     droppedReply('m0', 30, 'feishu', 'channelGone')]
   await mount()
   await click(zh['tab.source'])
-  const [feishu] = all('.dt-form > .dt-list > .dt-row')
+  const [, feishu] = all('.dt-form > .dt-list > .dt-row')
   const disclosure = (scope: Element) =>
     [...scope.querySelectorAll<HTMLElement>('[data-disclosure-row]')].find(row => row.textContent?.includes(zh.sourceDroppedTitle))!
   await click(disclosure(feishu!))
@@ -244,7 +255,7 @@ it('reads the settings again as soon as dsh-superagent answers after a save rest
   at({ page: 'settings', query: { group: 'source' } })
   await mount()
   await type(field<HTMLInputElement>('机器人的 lark-cli'), '/opt/bin/lark-bot')
-  const feishu = all('.dt-card')[0]!
+  const feishu = document.getElementById('dt-source-feishu')!
   await act(async () => { feishu.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
   expect(field('机器人的 lark-cli').matches(':disabled')).toBe(true)
   // dsh-superagent restarts: DSH answers with empty 404s, then it answers again.

@@ -37,6 +37,9 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
+import { sameDirectory } from '../infra/environment.ts'
+import { CHAT_PRESET } from '../sources/dsh.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
@@ -106,6 +109,8 @@ export class Runtime extends Service implements SourceHost {
       const board = this.board
       const effects = this.effects = new Effects(store, board)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board, kind => {
+        try { this.settings?.seedPolicyDefault(kind.kind) }
+        catch (error) { ctx.logger.warn('dsh-superagent: failed to seed default policy for %s: %s', kind.kind, String(error)) }
         // Sync source member lists once startup completes when a source plugin loads dynamically.
         if (kind.policy?.sync) void this.ready?.then(() => this.settings.syncable().includes(kind.kind) ? this.settings.sync(kind.kind) : undefined)
           .catch(() => { /* sync() records its failure in health. */ })
@@ -183,6 +188,21 @@ export class Runtime extends Service implements SourceHost {
     return ticketEnvironment({ deployment, sources, settings: this.store.settings(), ticket, ...trigger ? { trigger } : {} })
   }
   checkSetup(): void { this.setup.check() }
+  /** Creates a new DSH Superagent Chat conversation in the requested (or default) workspace. */
+  async createDshConversation(input: { workspaceId?: string; cwd?: string } = {}): Promise<{ sessionId: string }> {
+    let workspaceId: WorkspaceId
+    if (input.cwd) {
+      workspaceId = (await this.ctx.workspaceRegistry.create(input.cwd)).id
+    } else if (input.workspaceId) {
+      workspaceId = input.workspaceId as WorkspaceId
+    } else {
+      const workspaces = this.ctx.workspaceRegistry.list?.() ?? []
+      const preferred = workspaces.find(item => !sameDirectory(item.path, this.machine.stateDir)) ?? workspaces[0]
+      workspaceId = preferred ? preferred.id : (await this.ctx.workspaceRegistry.create(this.machine.stateDir)).id
+    }
+    const created = await this.ctx.sessionController.create({ workspaceId, agentPreset: CHAT_PRESET })
+    return { sessionId: created.sessionId }
+  }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
@@ -215,7 +235,9 @@ export class Runtime extends Service implements SourceHost {
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
-      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() },
+      models: () => this.ctx.sessionController.modelCatalog(),
+      createDshConversation: input => runtime.createDshConversation(input) }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
