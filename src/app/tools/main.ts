@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { UserError, followupOwners, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
-import { routerSessionOfChannel } from '../../sources/dsh.ts'
+import { isRouterSession, routerSessionOfChannel } from '../../sources/dsh.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
@@ -42,7 +42,8 @@ const RouteItemSchema = z.object({
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
-  workspace_id: z.string().nullish().describe('accept: registered target project ID from the candidate card; omit to use the source workspace.'),
+  workspace_id: z.string().nullish().describe('accept: registered project ID when no explicit project path was selected.'),
+  workspace_path: z.string().nullish().describe('accept: absolute project directory explicitly requested by the user, including an unregistered one. Takes precedence over workspace_id.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. Tool calls record receipts only; include its exact text as a separate paragraph in your assistant reply to the user. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
@@ -55,6 +56,7 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
   workspace_id: { check: z.string().min(1), reads: ['accept'], needs: [] },
+  workspace_path: { check: z.string().min(1), reads: ['accept'], needs: [] },
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
@@ -110,15 +112,35 @@ function routeTool(host: MainToolsHost, agent: Agent): Tool {
     name: 'orchestrator_route',
     description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
-    execute: async ({ decisions }) => {
+    execute: async ({ decisions }, signal) => {
       const decided = new Map<string, string>()
-      const results = decisions.map(item => {
+      const routeItem = async (item: RouteItem) => {
         const head = { trigger_id: item.trigger_id, kind: item.kind }
         const problem = invalid(item)
         if (problem) return { ...head, refused: problem }
         try {
           const trigger = host.store.triggers.get(item.trigger_id)
           if (trigger?.individuallyRouted && trigger.meta.sessionId !== agent.id) return { ...head, refused: 'This message belongs to another Router conversation.' }
+          if (item.kind === 'accept' && item.workspace_path != null) {
+            if (!trigger?.individuallyRouted || !trigger.human) return { ...head, refused: 'A project path requires a human Router request.' }
+            const disposition = host.store.triggers.disposition(trigger.id)
+            // Let the Engine answer replays or refused triggers without changing the registry.
+            if (!disposition?.routedTo && !disposition?.filtered) {
+              signal.throwIfAborted()
+              try {
+                // The DSH registry validates the directory and serializes create-or-reuse by canonical path.
+                const workspace = await host.context.workspaceRegistry.create(item.workspace_path)
+                item = { ...item, workspace_id: workspace.id }
+              } catch (error) {
+                const reason = `Cannot use project directory "${item.workspace_path}": ${error instanceof Error ? error.message : String(error)}`
+                // Finish this candidate so its assessment timer cannot redispatch the same failed request.
+                host.engine.decide(trigger.id, { kind: 'ignore', reason })
+                return { ...head, refused: reason }
+              }
+              signal.throwIfAborted()
+              if (!isRouterSession(host.context, agent.session)) return { ...head, refused: 'The originating session is no longer a Superagent Router.' }
+            }
+          }
           const result = route(host, item, decided)
           if ('refused' in result) return { ...head, ...result }
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
@@ -130,7 +152,9 @@ function routeTool(host: MainToolsHost, agent: Agent): Tool {
           host.context.logger.warn('dsh-superagent could not route trigger %s: %s', item.trigger_id, String(error))
           return { ...head, refused: `Not recorded: ${error instanceof Error ? error.message : String(error)}; retry this item` }
         }
-      })
+      }
+      const results = []
+      for (const item of decisions) results.push(await routeItem(item))
       host.requestPass()
       return { results }
     },

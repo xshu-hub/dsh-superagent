@@ -619,6 +619,43 @@ describe('DSH Superagent Router Source', () => {
     return (result.results as { ticket: { ticket_id: string } }[])[0]!.ticket.ticket_id
   }
 
+  it('accepts an explicit project path from another workspace and reuses it on later tickets', async () => {
+    const h = harness = await createHarness(), router = h.createChatSession('sample')
+    const path = mkdtempSync(join(h.workspaceDir, 'project with spaces '))
+    for (const label of ['first', 'second']) {
+      await h.submitMessage(router, human(label, '了解一下 ' + path + ' 这个项目'))
+      const accept = () => h.runTool(router.id, 'orchestrator_route', { decisions: [{
+        kind: 'accept', trigger_id: dshTriggerId(label), workspace_path: path,
+        title: label, acknowledgement: 'Inspecting the project.', worktree_name: 'inspect',
+      }] })
+      const result = await accept()
+      const registered = h.ctx.workspaceRegistry.list().filter(ws => ws.path === path)
+      expect(registered).toHaveLength(1)
+      const target = { id: registered[0]!.id, path }
+      expect(result.results).toMatchObject([{ decision: 'accept', ticket: { target_workspace: target } }])
+      const ticket = h.runtime.store.tickets.list().find(t => t.title === label)!
+      expect(ticket.execution?.target).toEqual(target)
+      expect((await accept()).results).toMatchObject([{ ticket: { ticket_id: ticket.id } }])
+    }
+    expect(h.runtime.store.tickets.list()).toHaveLength(2)
+  })
+
+  it.each(['path is not a directory', 'workspace registration failed'])('refuses the ticket on %s without using the source workspace', async reason => {
+    const h = harness = await createHarness(), router = h.createChatSession('sample')
+    const path = join(h.workspaceDir, 'unavailable')
+    await h.submitMessage(router, human('bad-target', '了解一下 ' + path + ' 这个项目'))
+    vi.spyOn(h.ctx.workspaceRegistry, 'create').mockRejectedValueOnce(new Error(reason))
+    const result = await h.runTool(router.id, 'orchestrator_route', { decisions: [{
+      kind: 'accept', trigger_id: dshTriggerId('bad-target'), workspace_path: path, workspace_id: 'ws-user',
+      title: 'Inspect project', acknowledgement: 'Inspecting.', worktree_name: 'inspect',
+    }] })
+    expect(result.results).toMatchObject([{ refused: expect.stringContaining(reason) }])
+    expect(JSON.stringify(result.results)).toContain('unavailable')
+    expect(h.runtime.store.tickets.list()).toHaveLength(0)
+    expect(h.runtime.store.triggers.disposition(dshTriggerId('bad-target'))?.routedTo).toBeUndefined()
+    expect(h.runtime.engine.candidate(dshTriggerId('bad-target'))).toBeUndefined()
+  })
+
   it('identifies each input in a single native turn and resolves explicit board numbers', async () => {
     const h = harness = await createHarness()
     const router = h.createChatSession('burst')
