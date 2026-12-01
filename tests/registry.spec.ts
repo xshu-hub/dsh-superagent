@@ -4,13 +4,70 @@ import { SettingsSchema } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { OutboundMessage } from '../src/core/index.ts'
+import { key, type ChannelRef, type OutboundMessage, type Trigger } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
-import { feishuChannel, feishuTrigger, feishuTriggerId } from '../src/sources/feishu-trigger.ts'
 import { testDeployment } from './fixtures/deployment.ts'
-import { feishuKind } from '../src/sources/feishu.ts'
+
+type ChatConfig = {
+  chats: { chatId: string; listen: 'mentions' | 'all' }[]
+  directMessages: boolean
+}
+
+const chatTriggerId = (messageId: string) => key('chat', messageId)
+const chatChannel = (chatId: string, messageId: string, direct: boolean): ChannelRef => ({
+  source: 'chat',
+  thread: `chat:${chatId}:${messageId}`,
+  address: { chatId, messageId, ...(direct ? { direct: 'true' } : {}) },
+})
+const chatTrigger = (input: { messageId: string; chatId: string; direct?: boolean; senderId: string; text: string; parentId?: string }): Trigger => ({
+  id: chatTriggerId(input.messageId),
+  source: 'chat',
+  threads: [{ source: 'chat', id: `${input.chatId}:${input.messageId}` }],
+  actor: { source: 'chat', id: input.senderId },
+  human: true,
+  at: '2026-09-09T00:00:00.000Z',
+  text: input.text,
+  channel: chatChannel(input.chatId, input.messageId, !!input.direct),
+  meta: { chatId: input.chatId, messageId: input.messageId, direct: !!input.direct, ...(input.parentId ? { parentId: input.parentId } : {}) },
+})
+
+const chatKind: SourceKind<ChatConfig> = {
+  kind: 'chat',
+  title: { zh: '群聊', en: 'Chat' },
+  description: { zh: '', en: '' },
+  health: ['chat'],
+  schema: z.object({
+    chats: z.array(z.object({ chatId: z.string(), listen: z.enum(['mentions', 'all']) })).default([]),
+    directMessages: z.boolean().default(true),
+  }).strict(),
+  fields: [],
+  repliesTo: trigger => typeof trigger.meta.parentId === 'string' ? chatTriggerId(trigger.meta.parentId) : undefined,
+  find: query => ({
+    threads: [],
+    terms: [...new Set([...query.matchAll(/\bom_[a-z0-9_]+\b/g)].map(match => match[0]))],
+  }),
+  channel: {
+    allowed: (address, config) => address.direct === 'true'
+      ? config.directMessages
+      : config.chats.some(item => item.chatId === address.chatId),
+    send: async ({ commands }, message) => {
+      await commands.run('git', ['reply', message.channel.address.messageId ?? '', message.text])
+      return 'sent'
+    },
+    link: address => ({ url: `https://chat.example/${address.chatId ?? ''}`, label: { zh: '群聊消息', en: 'Chat message' } }),
+  },
+  policy: {
+    schema: z.object({
+      allowed: z.array(z.object({ id: z.string().regex(/^ou_/), name: z.string().optional() }).strict()).default([]),
+      syncChat: z.string().default(''),
+    }).strict(),
+    fields: [],
+    explicit: { zh: '提及', en: 'mention' },
+    unnamed: { person: { zh: '群聊用户', en: 'Chat user' }, bot: { zh: '群聊机器人', en: 'Chat bot' } },
+  },
+}
 
 const probe: SourceKind<{ interval: number }> = {
   kind: 'probe', title: { zh: '探针', en: 'Probe' }, description: { zh: '', en: '' }, health: [],
@@ -110,20 +167,19 @@ describe('Source registry', () => {
   })
   it('names the Trigger whose message a Trigger\'s message answers, where its kind can', () => {
     const sources = new SourceRegistry(() => SettingsSchema.parse({}))
-    sources.register(feishuKind); sources.register(alpha)
-    const reply = feishuTrigger({ message_id: 'om_2', chat_id: 'oc_1', chat_type: 'group', sender_id: 'ou_alice', sender_type: 'user',
-      content: 'yes', create_time: '1757376000000', parent_id: 'om_1' }, 'ou_bot', 'cli_bot')!
-    expect(sources.repliesTo(reply)).toBe(feishuTriggerId('om_1'))
+    sources.register(chatKind); sources.register(alpha)
+    const reply = chatTrigger({ messageId: 'om_2', chatId: 'oc_1', senderId: 'ou_alice', text: 'yes', parentId: 'om_1' })
+    expect(sources.repliesTo(reply)).toBe(chatTriggerId('om_1'))
     expect(sources.repliesTo({ ...reply, meta: { ...reply.meta, parentId: undefined } })).toBeUndefined()
     expect(sources.repliesTo({ ...reply, source: 'alpha' })).toBeUndefined()
   })
   it('finds what a search query names in each kind\'s terms', () => {
     const sources = new SourceRegistry(() => SettingsSchema.parse({}))
-    sources.register(feishuKind); sources.register(alpha)
+    sources.register(chatKind); sources.register(alpha)
     expect(sources.find('#12')).toEqual({ threads: ['alpha:12'], terms: [] })
     expect(sources.find('see om_abc and om_abc, om_def')).toEqual({ threads: [], terms: ['om_abc', 'om_def'] })
     expect(sources.find('login fails')).toEqual({ threads: [], terms: [] })
-    expect(feishuKind.policy!.unnamed).toEqual({ person: { zh: '飞书用户', en: 'Feishu user' }, bot: { zh: '飞书机器人', en: 'Feishu bot' } })
+    expect(chatKind.policy!.unnamed).toEqual({ person: { zh: '群聊用户', en: 'Chat user' }, bot: { zh: '群聊机器人', en: 'Chat bot' } })
   })
   it('refuses a second registration of one kind and forgets a kind after its disposer runs', () => {
     const sources = new SourceRegistry(() => SettingsSchema.parse({}))
@@ -133,39 +189,37 @@ describe('Source registry', () => {
     expect(sources.instance('probe')).toBeUndefined()
   })
   it('validates each Source\'s part of the Policy with its kind, keeping parts of kinds that are not installed as stored', () => {
-    const sources = new SourceRegistry(() => SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice' }] } } } }))
-    sources.register(feishuKind); sources.register(alpha)
-    expect(sources.validatePolicy({ feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }] }, retired: { allowed: [], x: 1 } }))
-      .toEqual({ feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: '', admission: {} }, retired: { allowed: [], x: 1 } })
-    expect(() => sources.validatePolicy({ feishu: { allowed: [{ id: 'alice' }] } })).toThrow()
-    expect(sources.policyPart('feishu')).toEqual({ allowed: [{ id: 'ou_alice' }], syncChat: '', admission: {} })
+    const sources = new SourceRegistry(() => SettingsSchema.parse({ policy: { sources: { chat: { allowed: [{ id: 'ou_alice' }] } } } }))
+    sources.register(chatKind); sources.register(alpha)
+    expect(sources.validatePolicy({ chat: { allowed: [{ id: 'ou_alice', name: 'Alice' }] }, retired: { allowed: [], x: 1 } }))
+      .toEqual({ chat: { allowed: [{ id: 'ou_alice', name: 'Alice' }], syncChat: '', admission: {} }, retired: { allowed: [], x: 1 } })
+    expect(() => sources.validatePolicy({ chat: { allowed: [{ id: 'alice' }] } })).toThrow()
+    expect(sources.policyPart('chat')).toEqual({ allowed: [{ id: 'ou_alice' }], syncChat: '', admission: {} })
     expect(sources.policyPart('alpha')).toEqual({ allowed: [], admission: {} })
     sources.register(probe)
     expect(sources.policyPart('probe')).toBeUndefined()
   })
   it('allows a reply only on a Channel whose Source still listens to its chat', () => {
-    const settings = SettingsSchema.parse({ sources: { feishu: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }], directMessages: false } } } })
+    const settings = SettingsSchema.parse({ sources: { chat: { enabled: true, config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }], directMessages: false } } } })
     const sources = new SourceRegistry(() => settings)
-    expect(sources.channelAllowed({ source: 'feishu', address: { chatId: 'oc_team' } })).toBe(false)
-    sources.register(feishuKind); sources.register(alpha)
-    expect(sources.channelAllowed({ source: 'feishu', address: { chatId: 'oc_team' } })).toBe(true)
-    expect(sources.channelAllowed({ source: 'feishu', address: { chatId: 'oc_other' } })).toBe(false)
-    // A direct chat's id starts with oc_ too; the address says it is direct, and with direct messages off it gets no reply.
-    expect(sources.channelAllowed(feishuChannel('oc_dm', 'om_1', true))).toBe(false)
+    expect(sources.channelAllowed({ source: 'chat', address: { chatId: 'oc_team' } })).toBe(false)
+    sources.register(chatKind); sources.register(alpha)
+    expect(sources.channelAllowed({ source: 'chat', address: { chatId: 'oc_team' } })).toBe(true)
+    expect(sources.channelAllowed({ source: 'chat', address: { chatId: 'oc_other' } })).toBe(false)
+    expect(sources.channelAllowed(chatChannel('oc_dm', 'om_1', true))).toBe(false)
     expect(sources.channelAllowed({ source: 'alpha', address: { room: '7' } })).toBe(true)
   })
   it('delivers a reply to a direct message under the default settings', async () => {
     const sources = new SourceRegistry(() => SettingsSchema.parse({}))
-    sources.register(feishuKind)
-    const trigger = feishuTrigger({ message_id: 'om_dm', chat_id: 'oc_dm', chat_type: 'p2p', sender_id: 'ou_alice', sender_type: 'user',
-      content: 'fix it', create_time: '1757376000000' }, 'ou_bot', 'cli_bot')!
+    sources.register(chatKind)
+    const trigger = chatTrigger({ messageId: 'om_dm', chatId: 'oc_dm', direct: true, senderId: 'ou_alice', text: 'fix it' })
     const channel = trigger.channel!
     expect(channel.address).toEqual({ chatId: 'oc_dm', messageId: 'om_dm', direct: 'true' })
     expect(sources.channelAllowed(channel)).toBe(true)
     const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
-    const run = vi.spyOn(commands, 'run').mockResolvedValue('{"ok":true,"data":{}}')
+    const run = vi.spyOn(commands, 'run').mockResolvedValue('ok')
     const reply: OutboundMessage = { id: 'reply-1', channel, text: 'Done', kind: 'reply' }
     expect(await sources.send(reply, commands)).toBe('sent')
-    expect(run.mock.calls[0]![1]).toEqual(expect.arrayContaining(['+messages-reply', '--message-id', 'om_dm']))
+    expect(run.mock.calls[0]![1]).toEqual(['reply', 'om_dm', 'Done'])
   })
 })

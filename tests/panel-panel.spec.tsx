@@ -1,93 +1,80 @@
 // @vitest-environment jsdom
-// Panel search, glossary, route persistence, and host-down fallback.
-import { act } from 'react'
+// Pure Kanban chrome, route persistence, glossary dialog, and host-down / HTTP 500 / 404 exception recovery.
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, click, type, text, field } from './fixtures/panel.tsx'
-import { server, found } from './fixtures/panel-server.ts'
+import { usePanel, mount, remount, settle, all, click, text, find } from './fixtures/panel.tsx'
+import { server } from './fixtures/panel-server.ts'
 
 usePanel()
-it('states why a filtered search result has no Thread instead of opening an empty one', async () => {
-  server.search = { items: [found('e9', '2026-09-20T00:00:00Z', { source: 'feishu', actor: { source: 'feishu', id: 'someone' },
-    preview: 'issue text', threads: ['feishu:oc_7:om_7'],
-    filtered: 'source_disabled' })], threads: [] }
+
+it('renders a pure Kanban board without top title, search box, concurrency cap, or list view switcher', async () => {
   await mount()
-  await type(field<HTMLInputElement>(zh.searchLabel), 'issue')
-  await act(async () => { field<HTMLInputElement>(zh.searchLabel).closest('form')!.requestSubmit() }); await settle()
-  expect(text()).toContain('被来源过滤：来源已停用')
-  expect(all('.dt-search-results button').some(button => button.textContent === 'issue text')).toBe(false)
+  expect(document.querySelector('h1')).toBeNull()
+  expect(document.querySelector('input[type="search"]')).toBeNull()
+  expect(text()).not.toContain('0 / 3')
+  expect(text()).not.toContain('列表')
+  expect(all('.dt-col').map(col => col.querySelector('.dt-col-title')?.textContent)).toEqual([
+    zh['lane.todo'],
+    zh['lane.in_progress'],
+    zh['lane.in_review'],
+    zh['lane.blocked'],
+    zh['lane.done'],
+  ])
 })
 
-it('opens a search result older than the newest page around its Trigger', async () => {
-  server.search = { items: [found('e1', '2026-09-20T00:00:00Z')], threads: [] }
+it('expands a peeked card to the full Ticket detail page and restores that route after a remount', async () => {
   await mount()
-  await type(field<HTMLInputElement>(zh.searchLabel), 'message')
-  await act(async () => { field<HTMLInputElement>(zh.searchLabel).closest('form')!.requestSubmit() }); await settle()
-  expect(text()).toContain('找到 0 个工单、0 个线程、1 条触发')
-  await click(all('.dt-search-results button').find(button => button.textContent === 'message e1')!)
-  expect(server.requests.some(request => request.path.includes('around=e1'))).toBe(true)
-  expect(document.querySelector('.dt-highlight')?.textContent).toContain('message e1')
-})
-
-it('explains what can be searched when nothing matches', async () => {
-  await mount()
-  await type(field<HTMLInputElement>(zh.searchLabel), 'nothing')
-  await act(async () => { field<HTMLInputElement>(zh.searchLabel).closest('form')!.requestSubmit() }); await settle()
-  expect(text()).toContain('没有找到。可以输入触发文字')
-})
-
-it('returns to the exact page after a remount of the main panel', async () => {
-  await mount()
-  await click('修复回归')
+  await click(find(zh.peekTicket.replace('{title}', '修复回归')))
+  await settle()
+  await click(zh.openFullTicket)
+  expect(document.querySelector('.dt-page-title h2')?.textContent).toContain('修复回归')
   await remount()
-  expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
+  expect(document.querySelector('.dt-page-title h2')?.textContent).toContain('修复回归')
 })
 
-it('shows domain terms in the interface language only and lists both languages in the (?) glossary', async () => {
+it('shows domain terms in the interface language only and lists both languages in the (?) glossary modal', async () => {
   await mount(en)
-  expect(all('[role="tab"]').map(tab => tab.textContent)).toEqual(['Overview', 'Source', 'Trigger', 'Eval', 'Execution', 'Settings'])
+  expect(all('[role="tab"]')).toHaveLength(0)
   await click('Glossary')
   const dialog = document.querySelector('[role="dialog"]')!
   const row = [...dialog.querySelectorAll('tr')].find(item => item.textContent?.startsWith('Ticket'))!
-  expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['Ticket', '工单', 'An authorized unit of work'])
+  expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['Ticket', '工单', en['meaning.ticket']])
   expect(dialog.textContent).toContain('Accept 接单')
-  // Terms are grouped the way the tabs follow the flow, after the roles that act in it.
-  expect([...dialog.querySelectorAll('th.dt-glossary-group')].map(cell => cell.textContent)).toEqual(['Roles', 'Source', 'Trigger', 'Eval',
-    'Execution'])
-  expect([...dialog.querySelectorAll('tr')].find(item => item.textContent?.startsWith('Main Session'))!.textContent).toContain('prompts call it the orchestrator')
+  expect([...dialog.querySelectorAll('th.dt-glossary-group')].map(cell => cell.textContent)).toEqual([
+    en['glossaryGroup.roles'], en['glossaryGroup.workflow'], en['glossaryGroup.execution'],
+  ])
 })
 
-it('says dsh-superagent is not answering when its routes are gone, as while it restarts', async () => {
+it('handles host-down 404 and recovers cleanly when Retry is clicked', async () => {
   server.down = true
   await mount()
   expect(text()).toContain(zh.hostNotRunning)
   expect(text()).not.toContain('404')
+  server.down = false
+  await click(zh.retryLoad)
+  await settle()
+  expect(all('.dt-col')).toHaveLength(5)
+  expect(text()).toContain('修复回归')
 })
 
-it('closes search results on Escape and on a click outside the search', async () => {
+it('handles HTTP 500 on ticket loading and recovers on Retry without crashing', async () => {
+  server.failTickets = { status: 500, error: '' }
   await mount()
-  const search = field<HTMLInputElement>(zh.searchLabel)
-  const submit = async () => { await type(search,
-    'nothing'); await act(async () => { search.closest('form')!.requestSubmit() }); await settle() }
-  await submit()
-  expect(document.querySelector('.dt-search-results')).not.toBeNull()
-  await act(async () => { search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
-  expect(document.querySelector('.dt-search-results')).toBeNull()
-  await submit()
-  await act(async () => { document.querySelector('main')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })) })
-  expect(document.querySelector('.dt-search-results')).toBeNull()
+  expect(text()).toContain('500')
+  delete server.failTickets
+  await click(zh.retryLoad)
+  await settle()
+  expect(text()).toContain('修复回归')
 })
 
-it('shows the answer to the latest search only', async () => {
-  server.search = { items: [found('e1', '2026-09-20T00:00:00Z', { preview: 'old message' }), found('e2', '2026-09-21T00:00:00Z',
-    { preview: 'new message' })], threads: [] }
-  let release = () => {}
-  server.searching = async query => { if (query === 'old') await new Promise<void>(resolve => { release = resolve }) }
+it('handles missing 404 Ticket detail inside IssuePeek gracefully without unmounting the board', async () => {
+  server.failDetail = { t1: { status: 404, error: 'Ticket not found', code: 'unknownTicket' } }
+  delete server.ticketDetails.t1
   await mount()
-  const search = field<HTMLInputElement>(zh.searchLabel)
-  for (const query of ['old', 'new']) { await type(search,
-    query); await act(async () => { search.closest('form')!.requestSubmit() }); await settle() }
-  expect(all('.dt-search-results .dt-row-title').map(title => title.textContent)).toEqual(['new message'])
-  await act(async () => { release() }); await settle()
-  expect(all('.dt-search-results .dt-row-title').map(title => title.textContent)).toEqual(['new message'])
+  await click(find(zh.peekTicket.replace('{title}', '修复回归')))
+  await settle()
+  expect(document.querySelector('aside.dt-peek')).not.toBeNull()
+  await click(find(zh['inspectorTab.changes'], '[role="tab"]'))
+  expect(document.querySelector('aside.dt-peek')?.textContent).toContain(zh.ticketNotFound)
+  expect(all('.dt-col')).toHaveLength(5)
 })

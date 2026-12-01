@@ -1,98 +1,124 @@
-import { expect, it } from 'vitest'
-import { z } from 'zod'
-import { registerHttp } from '../src/app/http.ts'
-import { PromptConflict } from '../src/app/prompts.ts'
-import { SettingsConflict } from '../src/app/settings.ts'
-import type { HttpHost } from '../src/app/http.ts'
-import { SettingsSchema } from '../src/policy.ts'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it } from 'vitest'
+import { registerHttp, type HttpHost } from '../src/app/http.ts'
+import { Store } from '../src/app/store.ts'
+import { SourceRegistry } from '../src/sources/registry.ts'
+import { dshKind } from '../src/sources/dsh.ts'
 import { SetupError } from '../src/setup.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
-/** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
-function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
+
+let directory: string
+let store: Store
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-http-'))
+  store = new Store(join(directory, 'orchestrator.sqlite'))
+})
+afterEach(() => {
+  store.close()
+  rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+})
+
+function serve(overrides: Partial<HttpHost> = {}, host = '127.0.0.1') {
   let handler: Handler = async () => {}
   const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
-  registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
-  return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
+  const sources = new SourceRegistry(() => store.settings())
+  sources.register(dshKind)
+  const runtime: HttpHost = {
+    store,
+    sources,
+    executor: { activeCount: () => 1 },
+    health: { runtime: { state: 'ready', detail: 'ok' } },
+    ready: Promise.resolve(),
+    configured: () => true,
+    links: () => () => ({ url: '', label: { zh: 'DSH', en: 'DSH' } }),
+    ticketEnvironment: () => [{ key: 'DSH_SUPERAGENT_DIR', value: '/w/t1', description: { zh: '目录', en: 'Dir' }, owner: 'executor' }],
+    ...overrides,
+  }
+  registerHttp(ctx as never, runtime)
+  return async (method: string, path: string, headers: Headers = {}) => {
     let status = 0, text = ''
-    const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
-    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
-      value]) => value !== undefined))
-    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
-    return { status, body: JSON.parse(text) as Record<string, unknown> }
+    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([, value]) => value !== undefined))
+    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() {} }
+    await handler(req, { writeHead: (code: number) => { status = code }, end: (data = '') => { text = data } })
+    return { status, body: text ? JSON.parse(text) as Record<string, unknown> : {} }
   }
 }
 
-it('answers each kind of failure with its own status', async () => {
-  const saves: unknown[] = []
-  const call = serve({
-    store: { tickets: { get: () => undefined }, blockRevision: () => 0 },
-    sources: { instances: () => [{ id: 'feishu' }] },
-    settings: { save: async (...args: unknown[]) => {
-      saves.push(args)
-      if (args[1] === 'stale') throw new SettingsConflict('Settings changed. Reload before saving.')
-      if (args[1] === 'invalid') z.object({ maxWorkers: z.number() }).parse({})
-      if (args[1] === 'refused') throw new SetupError('feishuCliFailed')
-      if (args[1] === 'broken') throw new Error('disk full')
-      return { saved: true, revision: 1, restarting: false }
-    } },
+it('serves only the 4 read-only Kanban GET routes and rejects mutation verbs or removed settings/sources routes with 404', async () => {
+  const setupProblem = new SetupError('gitTooOld').problem
+  const call = serve({ setupProblem })
+  expect(await call('GET', 'state')).toMatchObject({
+    status: 200,
+    body: {
+      setup: { problem: { code: 'gitTooOld' } },
+      counts: { todo: 0, inProgress: 0, inReview: 0, blocked: 0, done: 0, activeAgents: 0, backgroundTasks: 0 },
+      health: { runtime: { state: 'ready', detail: 'ok' } },
+    },
   })
-  expect(await call('PUT', 'settings/executor', { value: 'stale', revision: 0 })).toMatchObject({ status: 409 })
-  expect(await call('PUT', 'settings/executor', { value: 'invalid', revision: 0 })).toMatchObject({ status: 400, body: { issues: [{ path: 'maxWorkers' }] } })
-  expect(await call('PUT', 'settings/source:feishu', { value: 'refused', revision: 0 })).toMatchObject({ status: 400, body: { setup: { code: 'feishuCliFailed', place: 'feishu' } } })
-  expect(await call('PUT', 'settings/executor', { value: 'broken', revision: 0 })).toEqual({ status: 500, body: { error: 'disk full' } })
-  // Block names are validated before calling settings.save: reject unknown blocks or non-existent Sources.
-  expect(await call('PUT', 'settings/pause', { value: {}, revision: 0 })).toMatchObject({ status: 400 })
-  expect(await call('PUT', 'settings/source:missing', { value: {}, revision: 0 })).toEqual({ status: 404, body: { error: 'Source not found' } })
-  expect(saves).toHaveLength(4)
-  expect(await call('POST', 'tickets/t9/retry')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
-  expect(await call('GET', 'nothing/here')).toEqual({ status: 404, body: { error: 'Unknown operation' } })
-  expect(await call('POST', 'executor/pause', 'not json')).toEqual({ status: 400, body: { error: 'The request body is not JSON' } })
+  expect(await call('GET', 'search?q=missing')).toEqual({ status: 200, body: { tickets: [] } })
+  expect(await call('GET', 'tickets?state=open&limit=5000&offset=bad')).toEqual({
+    status: 200,
+    body: { items: [], total: 0, next_offset: null },
+  })
+  expect(await call('GET', 'tickets/missing')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
+  expect(await call('GET', 'tickets/%E0%A4%A')).toEqual({ status: 400, body: { error: 'A path segment has a malformed escape' } })
+  // Removed write and settings routes must not exist.
+  for (const [verb, path] of [['GET', 'settings'], ['PUT', 'settings/executor'], ['POST', 'tickets/t1/stop'], ['POST', 'executor/pause'], ['GET', 'sources']] as const) {
+    expect(await call(verb, path), `${verb} ${path}`).toEqual({ status: 404, body: { error: 'Route not found' } })
+  }
 })
 
-it('decodes path parameters and parses each route\'s query', async () => {
-  const seen: unknown[] = []
-  const call = serve({
-    store: { settings: () => SettingsSchema.parse({}),
-      read: { decisions: (filter: unknown, offset: number, limit: number) => { seen.push({ filter, offset, limit }); return { items: [], more: false } } } },
-    links: () => () => ({ url: '', label: { zh: '', en: '' } }),
-    engine: { unsubscribe: (key: string) => { seen.push(key); return true } },
-    sessions: { delivery: async () => 'injected' },
+it('returns full read-only Ticket detail with routerSessionId and ticket environment', async () => {
+  const at = '2026-09-22T00:00:00.000Z'
+  store.triggers.save({
+    id: 'tr1', source: 'dsh', threads: [{ source: 'dsh', id: 'router-99' }],
+    actor: { source: 'dsh', id: 'local' }, human: true, at, text: 'Fix login regression', meta: { sessionId: 'router-99' },
   })
-  expect(await call('POST', `threads/${encodeURIComponent('feishu:oc_1:om/root')}/unsubscribe`)).toMatchObject({ status: 200, body: { context_delivery: 'injected' } })
-  // Invalid offsets default to 0, and limits above the route maximum are clamped.
-  expect(await call('GET', 'decisions?kind=accept%2Creopen&limit=500&offset=x&window=24h')).toEqual({ status: 200, body: { items: [], next_offset: null } })
-  expect(seen).toEqual(['feishu:oc_1:om/root', { filter: { kinds: ['accept', 'reopen'], since: expect.any(String) }, offset: 0, limit: 200 }])
+  store.tickets.save({
+    id: 't1', title: 'Fix login regression', decisionId: 'd1', channels: [], undelivered: [], createdAt: at, updatedAt: at,
+    mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed', sender: 'local' }, actor: { source: 'dsh', id: 'local' }, scope: 'login' },
+    origin: { triggerId: 'tr1', triggerIds: ['tr1'] },
+    assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at }],
+    inputs: [],
+  })
+  const call = serve()
+  const detail = await call('GET', 'tickets/t1')
+  expect(detail.status).toBe(200)
+  expect(detail.body).toMatchObject({
+    id: 't1',
+    number: 1,
+    lane: 'in_progress',
+    displayStatus: 'working',
+    title: 'Fix login regression',
+    originPrompt: 'Fix login regression',
+    routerSessionId: 'router-99',
+    sessionId: 'worker-t1',
+    environment: [{ key: 'DSH_SUPERAGENT_DIR', value: '/w/t1' }],
+    workspace: { directory: '', worktreeName: '', git: null },
+    backgroundTasks: { jobs: [], subagents: [] },
+    telemetry: { turns: 0, steps: 0, toolCalls: 0 },
+  })
 })
 
 it('answers only a same-origin request from the panel on the loopback address', async () => {
-  const call = serve({ sessions: { delivery: async () => 'injected' }, engine: { unsubscribe: () => true } })
-  const post = (headers: Headers) => call('POST', 'threads/feishu%3Aoc_1%3Aom_1/unsubscribe', undefined, headers)
-  for (const headers of [{ 'x-orchestrator-request': undefined }, { host: 'evil.example:3082' }, { host: '127.0.0.1:9999' },
-    { origin: 'http://evil.example' }, { host: 'localhost:3082', origin: 'http://127.0.0.1:3082' }]) {
-    expect(await post(headers), JSON.stringify(headers)).toEqual({ status: 403,
-      body: { error: 'Same-origin management request required' } })
+  const call = serve()
+  const get = (headers: Headers) => call('GET', 'state', headers)
+  for (const headers of [
+    { 'x-orchestrator-request': undefined },
+    { host: 'evil.example:3082' },
+    { host: '127.0.0.1:9999' },
+    { origin: 'http://evil.example' },
+    { host: 'localhost:3082', origin: 'http://127.0.0.1:3082' },
+  ]) {
+    expect(await get(headers), JSON.stringify(headers)).toEqual({
+      status: 403,
+      body: { error: 'Same-origin panel request required' },
+    })
   }
-  expect(await post({ host: 'localhost:3082', origin: 'http://localhost:3082' })).toMatchObject({ status: 200 })
-  // Management routes require a loopback Web server.
-  expect(() => serve({}, '0.0.0.0')).toThrow('Orchestrator management requires a loopback Web server')
-})
-
-it('answers a prompt save that lost a race with 409, and a settings body over 128 KiB with 400', async () => {
-  const saves: unknown[] = []
-  const call = serve({
-    machine: { promptMaxChars: { get: () => 100_000 } },
-    store: { atomic: (work: () => unknown) => work(), blockRevision: () => 0 },
-    prompts: { save: () => { throw new PromptConflict('Prompt version changed to 3; compare the latest version before saving') } },
-    sessions: { notify: () => {}, delivery: async () => 'injected' },
-    settings: { save: async (...args: unknown[]) => { saves.push(args); return { saved: true, revision: 1, restarting: false } } },
-  })
-  expect(await call('PUT', 'prompts', { config: {}, baseRevision: 2 }))
-    .toEqual({ status: 409, body: { error: 'Prompt version changed to 3; compare the latest version before saving' } })
-  const value = { prepare: 'x'.repeat(128 * 1024) }
-  expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
-    body: { error: `Request exceeds ${128 * 1024} bytes` } })
-  expect(saves).toEqual([])
+  expect(await get({ host: 'localhost:3082', origin: 'http://localhost:3082' })).toMatchObject({ status: 200 })
+  expect(() => serve({}, '0.0.0.0')).toThrow('Orchestrator panel requires a loopback Web server')
 })

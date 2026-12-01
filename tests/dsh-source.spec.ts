@@ -1,4 +1,4 @@
-/** DSH internal Source tests: policy default seeding, inbound/outbound pre-step hooks, idempotent replies, follow-ups, and real Format-v4 cold restore. */
+/** Built-in DSH Router Source tests: default policy seeding, synchronous decoration, inline pre-step candidate/follow-up injection, multi-session relays, and Format-v4 cold restore. */
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
@@ -12,17 +12,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Runtime } from '../src/app/runtime.ts'
-import { overview } from '../src/app/views/overview.ts'
-import { executorLoad } from '../src/app/views/tickets.ts'
-import { key } from '../src/core/index.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
-import { policyVersion } from '../src/policy.ts'
 import {
-  CHANNEL_SOURCE_KIND, CHAT_PRESET, SOURCE, createDshKind, dshAssistantMessageId, dshChannel, dshChannelInboxId, dshKind, dshThreadKey,
-  dshTriggerId, hasReplyInSession, installDshSource, sendDshReply,
+  ROUTER_PRESET, SOURCE, dshChannel, dshThreadKey, dshTriggerId, verifyDshChannel,
 } from '../src/sources/dsh.ts'
-import { sourceContext } from '../src/sources/host.ts'
 import { testMachine } from './fixtures/deployment.ts'
 
 interface FakeTool {
@@ -43,6 +37,8 @@ interface FakeDshAgent {
   cancel(): void
   whenIdle(): Promise<void>
   restrictions: unknown[]
+  steered: UserMessage[]
+  injected: UserMessage[]
 }
 
 interface Harness {
@@ -52,26 +48,25 @@ interface Harness {
   workspaceDir: string
   archived: SessionId[]
   persisted: Map<string, SessionEvent[]>
-  flushed: SessionId[]
   agents: Map<string, FakeDshAgent>
   tools: Map<string, Map<string, FakeTool>>
+  sections: Map<string, () => string>
   createChatSession(id: string, options?: { preset?: string; cwd?: string; workspaceId?: string }): FakeDshAgent
   submitMessage(agent: FakeDshAgent, message: UserMessage, downstream?: PreStepDecision): Promise<PreStepDecision>
   runTool(sessionId: string, name: string, args: unknown): Promise<Record<string, unknown>>
-  unregisterDsh(): void
   stop(): Promise<void>
 }
 
-async function createHarness(options: { stateDir?: string; registerDsh?: boolean } = {}): Promise<Harness> {
+async function createHarness(options: { stateDir?: string } = {}): Promise<Harness> {
   const stateDir = options.stateDir ?? mkdtempSync(join(tmpdir(), 'dsh-source-'))
   const workspaceDir = mkdtempSync(join(tmpdir(), 'dsh-ws-'))
   const ctx = new Context()
   const archived: SessionId[] = []
   const persisted = new Map<string, SessionEvent[]>()
-  const flushed: SessionId[] = []
   const agents = new Map<string, FakeDshAgent>()
   const liveSessions = new Map<string, Session>()
   const tools = new Map<string, Map<string, FakeTool>>()
+  const sections = new Map<string, () => string>()
   const workspaces: { id: WorkspaceId; path: string; title: string; createdAt: string; updatedAt: string; sessionIds: SessionId[] }[] = [
     { id: 'ws-user' as WorkspaceId, path: workspaceDir, title: 'user-ws', createdAt: '', updatedAt: '', sessionIds: [] },
   ]
@@ -105,9 +100,13 @@ async function createHarness(options: { stateDir?: string; registerDsh?: boolean
       guard: () => () => {},
     })
     agentCtx.reflect.provide('skills', { register: () => () => {} })
-    agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+    agentCtx.reflect.provide('systemPrompt', {
+      section: (spec: { text: () => string }) => { sections.set(id, spec.text); return () => { sections.delete(id) } },
+    })
 
     let selected: { provider: string; model: string } | undefined
+    const steered: UserMessage[] = []
+    const injected: UserMessage[] = []
     const inbox = {
       nextTurn: [] as UserMessage[],
       nextStep: [] as UserMessage[],
@@ -117,42 +116,30 @@ async function createHarness(options: { stateDir?: string; registerDsh?: boolean
         return index >= 0
       }),
     }
-    let idlePromise = Promise.resolve()
 
     const agent: FakeDshAgent = {
       id: sid,
       ctx: agentCtx,
       session,
       restrictions,
+      steered,
+      injected,
       model: {
         current: () => selected,
         select: value => { selected = value },
       },
       inbox,
       status: 'idle',
-      followup: message => {
-        inbox.nextTurn.push(message)
-        if (opts.preset === CHAT_PRESET) {
-          // Simulate agent-loop draining a queued followup turn on CHAT_PRESET sessions.
-          idlePromise = idlePromise.then(async () => {
-            const next = inbox.nextTurn.shift()
-            if (!next) return
-            await runPreStep(agent, next)
-          })
-        } else {
-          agent.status = 'running'
-        }
-      },
-      steer: message => { inbox.nextStep.push(message); agent.status = 'running' },
-      inject: () => {},
+      followup: message => { inbox.nextTurn.push(message); agent.status = 'running' },
+      steer: message => { inbox.nextStep.push(message); steered.push(message); agent.status = 'running' },
+      inject: message => { injected.push(message) },
       cancel: () => {},
-      whenIdle: async () => { await idlePromise },
+      whenIdle: async () => {},
     }
     agents.set(id, agent)
     return agent
   }
 
-  // Track pre-step waterfall listeners installed via ctx.on('agent/pre-step', ...)
   const preStepListeners: ((packet: {
     agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal
     modelSelection: { provider: string; model: string }
@@ -184,7 +171,7 @@ async function createHarness(options: { stateDir?: string; registerDsh?: boolean
       turn,
       step: 1,
       signal: new AbortController().signal,
-      modelSelection: agent.model.current() ?? { provider: 'dsh-superagent', model: 'channel' },
+      modelSelection: agent.model.current() ?? { provider: 'deepseek', model: 'deepseek-chat' },
     }
     let index = 0
     const next = async (): Promise<PreStepDecision> => {
@@ -193,6 +180,9 @@ async function createHarness(options: { stateDir?: string; registerDsh?: boolean
       return listener(packet, next)
     }
     const decision = await next()
+    if (decision.kind === 'enter') {
+      for (const item of decision.messages) agent.session.append('user/message', item, { surfaceOp: 'append' })
+    }
     agent.session.append('turn/end', { turn, reason: { kind: decision.kind === 'enter' ? 'completed' : 'blocked' } })
     persisted.set(agent.id, [...agent.session.snapshotEvents()])
     return decision
@@ -212,14 +202,10 @@ async function createHarness(options: { stateDir?: string; registerDsh?: boolean
     },
   }
 
-  const agentsService = {
-    get: (id: string) => agents.get(id),
-    list: () => [...agents.values()],
-  }
+  const agentsService = { get: (id: string) => agents.get(id), list: () => [...agents.values()] }
   const sessionsService = {
     get: (id: string) => liveSessions.get(id),
     flush: async (session: Session) => {
-      flushed.push(session.id)
       persisted.set(session.id, [...session.snapshotEvents()])
       return true
     },
@@ -252,7 +238,7 @@ async function createHarness(options: { stateDir?: string; registerDsh?: boolean
       const live = agents.get(id)
       if (live) return { agent: live }
       if (persisted.has(id)) {
-        const resumed = makeAgent(id, { preset: CHAT_PRESET, cwd: workspaceDir })
+        const resumed = makeAgent(id, { preset: ROUTER_PRESET, cwd: workspaceDir })
         ctx.emit('agent/created', { agent: resumed as unknown as Agent, source: 'resume' })
         return { agent: resumed }
       }
@@ -290,16 +276,8 @@ async function createHarness(options: { stateDir?: string; registerDsh?: boolean
   const runtime = new Runtime(ctx, testMachine({ stateDir }), () => {})
   await runtime.ready
 
-  let disposeDsh = () => {}
-  if (options.registerDsh !== false) {
-    const kind = createDshKind(ctx)
-    const unregister = runtime.sources.register(kind)
-    const uninstall = installDshSource(ctx, sourceContext(runtime, kind))
-    disposeDsh = () => { uninstall(); unregister() }
-  }
-
   const createChatSession = (id: string, opts: { preset?: string; cwd?: string; workspaceId?: string } = {}) => {
-    const preset = opts.preset ?? CHAT_PRESET
+    const preset = opts.preset ?? ROUTER_PRESET
     const cwd = opts.cwd ?? workspaceDir
     const agent = makeAgent(id, { preset, cwd })
     const ws = workspaces.find(item => item.id === (opts.workspaceId ?? 'ws-user'))
@@ -318,23 +296,21 @@ async function createHarness(options: { stateDir?: string; registerDsh?: boolean
     workspaceDir,
     archived,
     persisted,
-    flushed,
     agents,
     tools,
+    sections,
     createChatSession,
     submitMessage: runPreStep,
     runTool,
-    unregisterDsh: disposeDsh,
     stop: async () => {
-      disposeDsh()
       await runtime.stop()
-      rmSync(workspaceDir, { recursive: true, force: true })
-      if (!options.stateDir) rmSync(stateDir, { recursive: true, force: true })
+      rmSync(workspaceDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+      if (!options.stateDir) rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     },
   }
 }
 
-describe('DSH internal Source', () => {
+describe('DSH Superagent Router Source', () => {
   let harness: Harness | undefined
   afterEach(async () => {
     await harness?.stop()
@@ -342,46 +318,15 @@ describe('DSH internal Source', () => {
     vi.restoreAllMocks()
   })
 
-  it('seeds local as the default allowed DSH sender on a fresh store without bumping policy revision, and never re-seeds after a policy save', async () => {
-    harness = await createHarness({ registerDsh: false })
-    const { runtime, ctx } = harness
-    expect(runtime.store.blockRevision('policy')).toBe(0)
-    expect(runtime.store.settings().policy.sources).toEqual({})
-
-    const kind = createDshKind(ctx)
-    let unregister = runtime.sources.register(kind)
-    expect(runtime.store.settings().policy.sources.dsh?.allowed).toEqual([{ id: 'local', name: 'Local' }])
-    expect(runtime.store.blockRevision('policy')).toBe(0)
-
-    const problems = () => overview(
-      { store: runtime.store, sources: runtime.sources, links: runtime.links() },
-      runtime.health,
-      policyVersion(runtime.store.settings()),
-      executorLoad(runtime.store, runtime.executor.activeCount()),
-    ).problems
-    expect(problems()).not.toContainEqual({ kind: 'no-allowed' })
-
-    // Operator explicitly removes DSH allowed senders and saves the policy block.
-    const policy = runtime.store.settings().policy
-    await runtime.settings.save('policy', { ...policy, sources: {} }, runtime.store.blockRevision('policy'), 'panel')
-    expect(runtime.store.blockRevision('policy')).toBe(1)
-    expect(problems()).toContainEqual({ kind: 'no-allowed' })
-
-    // Re-registering dshKind after an explicit policy save must NOT re-seed `local`.
-    unregister()
-    unregister = runtime.sources.register(kind)
-    expect(runtime.store.settings().policy.sources.dsh).toBeUndefined()
-    expect(problems()).toContainEqual({ kind: 'no-allowed' })
-    unregister()
-  })
-
-  it('translates user messages into idempotent Triggers, populates DSH_SUPERAGENT_DSH_WORKSPACE, appends no system/message, and respects upstream pre-step rejection', async () => {
+  it('decorates Superagent Router sessions synchronously on creation, injects candidate cards inline in pre-step, and ignores standard sessions', async () => {
     harness = await createHarness()
     const { runtime, workspaceDir } = harness
-    const chat = harness.createChatSession('chat-1', { cwd: workspaceDir })
+    expect(runtime.store.settings().policy.sources.dsh?.allowed).toEqual(expect.arrayContaining([{ id: 'local', name: 'Local' }]))
 
-    expect(chat.restrictions).toEqual([{ allow: [] }])
-    expect(chat.model.current()).toEqual({ provider: 'dsh-superagent', model: 'channel' })
+    const router = harness.createChatSession('router-1', { cwd: workspaceDir })
+    // Synchronously decorated before any pre-step runs!
+    expect(harness.tools.get('router-1')?.has('orchestrator_route')).toBe(true)
+    expect(harness.sections.get('router-1')?.()).toContain('Superagent Router')
 
     const userMsg: UserMessage = {
       id: 'u-1' as MessageId,
@@ -389,229 +334,175 @@ describe('DSH internal Source', () => {
       content: [{ type: 'text', text: 'Create hello.txt in this workspace' }],
       source: { kind: 'user' },
     }
-    const decision = await harness.submitMessage(chat, userMsg)
-    expect(decision).toEqual({ kind: 'enter', messages: [] })
-
-    // Surface contains user/message and ZERO system/message events.
-    const events = chat.session.snapshotEvents()
-    expect(events.some(event => event.type === 'system/message')).toBe(false)
-    expect(events.filter(event => event.type === 'user/message')).toHaveLength(1)
-    expect(harness.flushed).toContain(chat.id)
-
-    // Trigger is stored with exact deterministic ID, channel, and workspace metadata.
-    const triggerId = dshTriggerId('u-1')
-    const stored = runtime.store.triggers.get(triggerId)
-    expect(stored).toMatchObject({
-      id: triggerId,
-      source: SOURCE,
-      threads: [{ source: SOURCE, id: 'chat-1' }],
-      actor: { source: SOURCE, id: 'local' },
-      human: true,
-      addressed: 'direct',
-      text: 'Create hello.txt in this workspace',
-      channel: dshChannel('chat-1'),
-      meta: { sessionId: 'chat-1', messageId: 'u-1', workspaceId: 'ws-user', workspacePath: workspaceDir },
+    const decision = await harness.submitMessage(router, userMsg)
+    expect(decision.kind).toBe('enter')
+    const entered = decision.kind === 'enter' ? decision.messages : []
+    expect(entered).toHaveLength(2)
+    expect(entered[0]).toBe(userMsg)
+    const candidatePayload = JSON.parse(entered[1]!.content[0]!.type === 'text' ? entered[1]!.content[0]!.text : '{}') as Record<string, unknown>
+    expect(candidatePayload).toMatchObject({
+      kind: 'candidate',
+      trigger_id: dshTriggerId('u-1'),
+      strength: 'explicit',
     })
 
-    // Re-submitting the same message ID is deduplicated by the Engine.
-    const dup = runtime.receive(stored!)
-    expect(dup).toBe('duplicate')
-
-    // Pump passes so Eval starts, then accept the trigger and verify DSH_SUPERAGENT_DSH_WORKSPACE is populated.
+    // Background assessment effect was cancelled because candidate was delivered inline.
+    expect(runtime.effects.pending('assessment')).toBe(false)
     await runtime.pump()
-    const routed = await harness.runTool(runtime.masterId, 'orchestrator_route', {
-      decisions: [{ kind: 'accept', trigger_id: triggerId, title: 'Create hello.txt', worktree_name: 'create-hello', acknowledgement: '收到，开始处理。' }],
+    await runtime.idle()
+    expect(router.steered).toEqual([])
+
+    const triggerId = dshTriggerId('u-1')
+    const routed = await harness.runTool('router-1', 'orchestrator_route', {
+      decisions: [{ kind: 'accept', trigger_id: triggerId, title: 'Create hello.txt', worktree_name: 'create-hello', acknowledgement: '收到，开始创建 hello.txt。' }],
     }) as { results: { ticket?: { ticket_id: string } }[] }
     const ticketId = routed.results[0]!.ticket!.ticket_id
     const ticket = runtime.store.tickets.get(ticketId)!
-    const env = runtime.ticketEnvironment(ticket)
-    expect(env.find(item => item.key === 'DSH_SUPERAGENT_DSH_WORKSPACE')?.value).toBe(workspaceDir)
+    expect(runtime.ticketEnvironment(ticket).find(item => item.key === 'DSH_SUPERAGENT_DSH_WORKSPACE')?.value).toBe(workspaceDir)
 
-    // Upstream rejection (e.g. ArchivedSessionGate) must short-circuit without mutating session or creating a Trigger.
-    const beforeEvents = chat.session.seq
-    const rejectedMsg: UserMessage = {
+    // Upstream rejection short-circuits without creating a Trigger.
+    const rejected = await harness.submitMessage(router, {
       id: 'u-rejected' as MessageId,
       role: 'user',
       content: [{ type: 'text', text: 'Should be rejected' }],
       source: { kind: 'user' },
-    }
-    const rejected = await harness.submitMessage(chat, rejectedMsg, { kind: 'reject' })
+    }, { kind: 'reject' })
     expect(rejected).toEqual({ kind: 'reject' })
-    expect(chat.session.snapshotEvents().slice(beforeEvents).some(e => e.type === 'user/message')).toBe(false)
     expect(runtime.store.triggers.get(dshTriggerId('u-rejected'))).toBeUndefined()
 
-    // Non-CHAT_PRESET sessions pass through untouched.
+    // Non-ROUTER_PRESET sessions pass through untouched and undecorated.
     const standard = harness.createChatSession('std-1', { preset: 'standard', cwd: workspaceDir })
+    expect(harness.tools.get('std-1')?.size ?? 0).toBe(0)
     const stdMsg: UserMessage = { id: 'u-std' as MessageId, role: 'user', content: [{ type: 'text', text: 'Normal chat' }], source: { kind: 'user' } }
     const passed = await harness.submitMessage(standard, stdMsg)
     expect(passed).toEqual({ kind: 'enter', messages: [stdMsg] })
     expect(runtime.store.triggers.get(dshTriggerId('u-std'))).toBeUndefined()
   })
 
-  it('fans out human follow-ups on the same DSH conversation directly to the live Ticket, and resumes after ready', async () => {
+  it('fans out follow-ups inline to the live Ticket and routes worker relays strictly back to each Ticket\'s own Router Session', async () => {
     harness = await createHarness()
     const { runtime } = harness
-    const chat = harness.createChatSession('chat-follow')
+    const routerA = harness.createChatSession('router-a')
+    const routerB = harness.createChatSession('router-b')
 
-    await harness.submitMessage(chat, {
-      id: 'm-1' as MessageId,
-      role: 'user',
-      content: [{ type: 'text', text: 'Fix the header' }],
-      source: { kind: 'user' },
-    })
-    const firstId = dshTriggerId('m-1')
-    await runtime.pump()
-    const routed = await harness.runTool(runtime.masterId, 'orchestrator_route', {
-      decisions: [{ kind: 'accept', trigger_id: firstId, title: 'Fix header', worktree_name: 'fix-header', acknowledgement: '收到，开始修复表头。' }],
+    await harness.submitMessage(routerA, { id: 'a-1' as MessageId, role: 'user', content: [{ type: 'text', text: 'Fix header' }], source: { kind: 'user' } })
+    await harness.submitMessage(routerB, { id: 'b-1' as MessageId, role: 'user', content: [{ type: 'text', text: 'Fix footer' }], source: { kind: 'user' } })
+
+    const resA = await harness.runTool('router-a', 'orchestrator_route', {
+      decisions: [{ kind: 'accept', trigger_id: dshTriggerId('a-1'), title: 'Fix header', worktree_name: 'fix-header', acknowledgement: '收到，修复页眉。' }],
     }) as { results: { ticket?: { ticket_id: string } }[] }
-    const ticketId = routed.results[0]!.ticket!.ticket_id
+    const resB = await harness.runTool('router-b', 'orchestrator_route', {
+      decisions: [{ kind: 'accept', trigger_id: dshTriggerId('b-1'), title: 'Fix footer', worktree_name: 'fix-footer', acknowledgement: '收到，修复页脚。' }],
+    }) as { results: { ticket?: { ticket_id: string } }[] }
+    const ticketA = resA.results[0]!.ticket!.ticket_id
+    const ticketB = resB.results[0]!.ticket!.ticket_id
     await runtime.pump()
     await runtime.idle()
 
-    // Follow-up message while ticket is open fans out directly without queuing a new Eval.
-    await harness.submitMessage(chat, {
-      id: 'm-2' as MessageId,
-      role: 'user',
-      content: [{ type: 'text', text: 'Also align the icon' }],
-      source: { kind: 'user' },
+    // Follow-up in routerA attaches inline follow_up notice and fans out directly to ticketA without starting an Eval.
+    const followDecision = await harness.submitMessage(routerA, {
+      id: 'a-2' as MessageId, role: 'user', content: [{ type: 'text', text: 'Also align the icon' }], source: { kind: 'user' },
     })
-    const secondId = dshTriggerId('m-2')
-    const thread = runtime.store.threads.get(dshThreadKey('chat-follow'))!
-    expect(thread.pending).not.toContain(secondId)
-    expect(thread.evaluating).toBeUndefined()
-    expect(runtime.store.tickets.get(ticketId)!.inputs.some(input => input.kind === 'trigger' && input.triggerId === secondId)).toBe(true)
+    const followMessages = followDecision.kind === 'enter' ? followDecision.messages : []
+    expect(followMessages).toHaveLength(2)
+    expect(JSON.parse(followMessages[1]!.content[0]!.type === 'text' ? followMessages[1]!.content[0]!.text : '{}')).toMatchObject({
+      kind: 'follow_up',
+      trigger_id: dshTriggerId('a-2'),
+    })
+    const threadA = runtime.store.threads.get(dshThreadKey('router-a'))!
+    expect(threadA.evaluating).toBeUndefined()
+    expect(runtime.store.tickets.get(ticketA)!.inputs.some(input => input.kind === 'trigger' && input.triggerId === dshTriggerId('a-2'))).toBe(true)
 
-    // Worker reports ready -> without bound threads, ticket ends as completed.
+    // Worker A reports ready -> relayed ONLY to routerA, never routerB!
+    await harness.runTool(workerSessionId(ticketA), 'orchestrator_report', { state: 'ready', summary: 'Header fixed.' })
+    await runtime.idle()
+    expect(routerA.steered.map(m => JSON.parse(m.content[0]!.type === 'text' ? m.content[0]!.text : '{}'))).toEqual([
+      expect.objectContaining({ kind: 'worker_report', state: 'ready', ticket: expect.objectContaining({ ticket_id: ticketA }) }),
+    ])
+    expect(routerB.steered).toEqual([])
+
+    // Human follow-up after completion resumes ticketA.
+    await harness.submitMessage(routerA, {
+      id: 'a-3' as MessageId, role: 'user', content: [{ type: 'text', text: 'One more tweak please' }], source: { kind: 'user' },
+    })
     await runtime.pump()
     await runtime.idle()
-    const workerId = workerSessionId(ticketId)
-    await harness.runTool(workerId, 'orchestrator_report', { state: 'ready', summary: 'Header fixed and verified.' })
-    expect(runtime.store.tickets.get(ticketId)!.ended?.outcome).toBe('completed')
-
-    // Human follow-up after completion resumes the ticket.
-    await harness.submitMessage(chat, {
-      id: 'm-3' as MessageId,
-      role: 'user',
-      content: [{ type: 'text', text: 'One more tweak please' }],
-      source: { kind: 'user' },
-    })
-    await runtime.pump()
-    const resumed = runtime.store.tickets.get(ticketId)!
+    const resumed = runtime.store.tickets.get(ticketA)!
     expect(resumed.ended).toBeUndefined()
     expect(resumed.inputs.some(input => input.kind === 'resumed')).toBe(true)
+    void ticketB
   })
 
-  it('delivers outbound replies idempotently as assistant/message, survives retries without duplication, and returns gone for archived or deleted sessions', async () => {
+  it('settles channel receipts via verifyDshChannel for live, persisted, archived, and deleted sessions', async () => {
     harness = await createHarness()
-    const { ctx, runtime } = harness
-    const chat = harness.createChatSession('chat-out')
+    const { ctx } = harness
+    harness.createChatSession('router-out')
 
     const message = {
       id: 'out-1',
-      channel: dshChannel('chat-out'),
-      text: '收到，已经开始处理。',
+      channel: dshChannel('router-out'),
+      text: '已完成处理。',
       kind: 'reply' as const,
       ticketId: 't-1',
     }
+    expect(await verifyDshChannel(ctx, message)).toBe('sent')
 
-    // First send writes step/start -> assistant/message -> step/end and creates no Trigger.
-    expect(await sendDshReply(ctx, message)).toBe('sent')
-    expect(hasReplyInSession(chat.session, 'out-1')).toBe(true)
-    const assistantEvents = chat.session.snapshotEvents().filter(event => event.type === 'assistant/message')
-    expect(assistantEvents).toHaveLength(1)
-    expect(assistantEvents[0]!.data.message.id).toBe(dshAssistantMessageId('out-1'))
-    expect(runtime.store.triggers.get(dshTriggerId(dshChannelInboxId('out-1')))).toBeUndefined()
-
-    // Live retry is a no-op and does not duplicate.
-    expect(await sendDshReply(ctx, message)).toBe('sent')
-    expect(chat.session.snapshotEvents().filter(event => event.type === 'assistant/message')).toHaveLength(1)
-
-    // Cold retry after simulated restart checks persisted log and returns 'sent' without waking or duplicating.
-    const resolveSpy = vi.spyOn(ctx.sessionController, 'resolveAgent')
-    harness.agents.delete('chat-out')
+    // Cold persisted session (not live in memory) also settles as 'sent'.
+    harness.agents.delete('router-out')
     vi.spyOn(ctx.sessions, 'get').mockReturnValue(undefined)
-    expect(await sendDshReply(ctx, message)).toBe('sent')
-    expect(resolveSpy).not.toHaveBeenCalled()
+    expect(await verifyDshChannel(ctx, message)).toBe('sent')
 
-    // Archived session returns 'gone'.
-    harness.archived.push(SessionId('chat-out'))
-    expect(await sendDshReply(ctx, { ...message, id: 'out-2' })).toBe('gone')
+    // Archived session settles as 'gone'.
+    harness.archived.push(SessionId('router-out'))
+    expect(await verifyDshChannel(ctx, { ...message, id: 'out-2' })).toBe('gone')
 
-    // Missing / deleted session returns 'gone'.
-    expect(await sendDshReply(ctx, { ...message, id: 'out-3', channel: dshChannel('chat-deleted') })).toBe('gone')
-
-    // createDshConversation creates a CHAT_PRESET session in the preferred user workspace.
-    const created = await runtime.createDshConversation({})
-    const createdAgent = harness.agents.get(created.sessionId)!
-    expect(createdAgent.session.header.agentPreset).toBe(CHAT_PRESET)
-    expect(createdAgent.session.header.cwd).toBe(harness.workspaceDir)
+    // Missing / deleted session settles as 'gone'.
+    expect(await verifyDshChannel(ctx, { ...message, id: 'out-3', channel: dshChannel('router-deleted') })).toBe('gone')
   })
 
-  it('keeps the main Session singleton masterId across restarts on the same stateDir', async () => {
-    const sharedDir = mkdtempSync(join(tmpdir(), 'dsh-master-'))
-    try {
-      const first = await createHarness({ stateDir: sharedDir })
-      const firstMasterId = first.runtime.masterId
-      await first.stop()
-
-      const second = await createHarness({ stateDir: sharedDir })
-      expect(second.runtime.masterId).toBe(firstMasterId)
-      await second.stop()
-    } finally {
-      rmSync(sharedDir, { recursive: true, force: true })
-    }
-  })
-
-  it('passes real Format-v4 strict cold-parse validation on a 2-turn inbound + outbound session log', () => {
-    const sid = SessionId('chat-v4-cold')
+  it('passes real Format-v4 strict cold-parse validation on a Superagent Router session log', () => {
+    const sid = SessionId('router-v4-cold')
     const header: SessionHeader = {
       version: SESSION_FORMAT_VERSION,
       id: sid,
       createdAt: 1_760_000_000_000,
       cwd: tmpdir(),
       isSeeded: false,
-      agentPreset: CHAT_PRESET,
+      agentPreset: ROUTER_PRESET,
     }
     const session = Session.create(sid, undefined, header)
 
-    // Turn 1: inbound user prompt (dsh-agent-loop inbox splice + turn/start + pre-step user/message + turn/end).
     const userMsg: UserMessage = {
       id: 'user-msg-1' as MessageId,
       role: 'user',
       content: [{ type: 'text', text: 'Create hello.txt' }],
       source: { kind: 'user' },
     }
+    const noticeMsg: UserMessage = {
+      id: 'notice-msg-1' as MessageId,
+      role: 'user',
+      content: [{ type: 'text', text: '{"kind":"candidate"}' }],
+      source: { kind: 'dsh-superagent', form: 'notice', summary: 'Candidate' } as never,
+    }
     session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [userMsg] })
     session.append('turn/start', { turn: 1 })
     session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
     session.append('user/message', userMsg, { surfaceOp: 'append' })
-    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-
-    // Turn 2: outbound channel reply via agent.followup + pre-step step/start + assistant/message + step/end + turn/end.
-    const outboundId = 'reply-1'
-    const channelMsg: UserMessage = {
-      id: dshChannelInboxId(outboundId),
-      role: 'user',
-      content: [{ type: 'text', text: 'Done: created hello.txt' }],
-      source: { kind: CHANNEL_SOURCE_KIND } as never,
-    }
-    session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [channelMsg] })
-    session.append('turn/start', { turn: 2 })
-    session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] })
-    session.append('step/start', { turn: 2, step: 1 })
+    session.append('user/message', noticeMsg, { surfaceOp: 'append' })
+    session.append('step/start', { turn: 1, step: 1 })
     session.append('assistant/message', {
-      turn: 2,
+      turn: 1,
       step: 1,
       message: {
-        id: dshAssistantMessageId(outboundId),
+        id: 'asst-msg-1' as MessageId,
         role: 'assistant',
-        content: [{ type: 'text', text: 'Done: created hello.txt' }],
-        source: { kind: 'model', provider: 'dsh-superagent', model: 'channel' },
+        content: [{ type: 'text', text: '收到，已为您派发执行器创建 hello.txt。' }],
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
       },
-      stream: [{ type: 'text-chunks', time0: 1_760_000_001_000, index: 0, dt: [0], texts: ['Done: created hello.txt'] }],
+      stream: [{ type: 'text-chunks', time0: 1_760_000_001_000, index: 0, dt: [0], texts: ['收到，已为您派发执行器创建 hello.txt。'] }],
     }, { surfaceOp: 'append' })
-    session.append('step/end', { turn: 2, step: 1 })
-    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    session.append('step/end', { turn: 1, step: 1 })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 
     const formatHeader: SessionFormatHeader = {
       version: header.version,
@@ -641,11 +532,6 @@ describe('DSH internal Source', () => {
       SessionLogOffset(artifact.inheritedEventCount),
       'detached',
     )
-
-    expect(restored.surface.nodes).toHaveLength(2)
-    expect(restored.deriveMessages()).toEqual([
-      expect.objectContaining({ id: 'user-msg-1', role: 'user', content: [{ type: 'text', text: 'Create hello.txt' }] }),
-      expect.objectContaining({ id: dshAssistantMessageId(outboundId), role: 'assistant', content: [{ type: 'text', text: 'Done: created hello.txt' }] }),
-    ])
+    expect(restored.surface.nodes).toHaveLength(3)
   })
 })

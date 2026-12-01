@@ -1,19 +1,17 @@
 /** Built-in prompt sections, role policies, and transcript projections for orchestrator and worker Sessions. */
-import { bundledSkills, promptFile } from './skill-files.ts'
+import { promptFile } from './skill-files.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 export { textPage } from './cards.ts'
 
-/** Built-in host-delivery and tool-usage rules shared by all Sessions; a team may override them (`builtInParts`). */
+/** Built-in host-delivery and tool-usage rules shared by all Sessions. */
 export const sharedPrompt = promptFile('shared')
 export const masterPrompt = promptFile('orchestrator')
 export const workerPrompt = promptFile('worker')
-/** Built-in policy sections referenced by role prompts; a team may override them. */
+/** Built-in policy sections referenced by role prompts. */
 export const guides: Readonly<Record<string, string>> = Object.fromEntries(['subscriptions', 'replies', 'dispatch', 'work']
   .map(name => [name, promptFile(name)]))
-/** Bundled Source skills registered by dsh-superagent; a team may override their text. */
-export const sourceSkills: Readonly<Record<'feishu', string>> = { feishu: bundledSkills.feishu.content }
 export const cliNotes = promptFile('cli')
-/** Default text for the team-editable prompt sections (communication, ticket scope, and delivery). */
+/** Default text for the communication, ticket scope, and delivery prompt sections. */
 export const teamDefaults = {
   communication: promptFile('team/communication'), scope: promptFile('team/scope'), delivery: promptFile('team/delivery'),
 }

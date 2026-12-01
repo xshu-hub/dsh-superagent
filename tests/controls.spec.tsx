@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it } from 'vitest'
-import { Modal, SegmentedTabs } from '../src/client/controls.tsx'
+import { Modal } from '../src/client/controls.tsx'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -13,7 +13,9 @@ it('imports no DSH client runtime package, only React and type declarations', ()
   const dir = join(process.cwd(), 'src/client')
   for (const name of readdirSync(dir)) {
     const source = readFileSync(join(dir, name), 'utf8')
-    for (const match of source.matchAll(/^import (type )?[^'"]*from '(@deepseek-ai\/[^']+)'/gm)) expect({ name, from: match[2], typeOnly: !!match[1] }).toMatchObject({ typeOnly: true })
+    for (const match of source.matchAll(/^import (type )?[^'"]*from '(@deepseek-ai\/[^']+)'/gm)) {
+      expect({ name, from: match[2], typeOnly: !!match[1] }).toMatchObject({ typeOnly: true })
+    }
     expect(source).not.toContain('dsh-client-ui-primitives\'')
   }
 })
@@ -77,22 +79,5 @@ it('keeps the focus inside the dialog when its parent re-renders, and Tab and Sh
   expect(document.activeElement).toBe(close)
   await tab(true)
   expect(document.activeElement).toBe(last)
-  act(() => { root.unmount() })
-})
-
-it('moves the tab selection with arrow keys and wraps at the ends', async () => {
-  const seen: string[] = []
-  function Harness() {
-    const [value, setValue] = useState<'a' | 'b' | 'c'>('a')
-    return <SegmentedTabs label="pages" value={value} onChange={next => { seen.push(next); setValue(next) }} items={(['a', 'b', 'c'] as const).map(item => ({ value: item, label: item, id: `t-${item}`, panelId: 'p' }))} />
-  }
-  const container = document.createElement('div'); document.body.append(container)
-  const root = createRoot(container)
-  await act(async () => { root.render(<Harness />) })
-  const list = container.querySelector('[role="tablist"]')!
-  await act(async () => { list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })) })
-  await act(async () => { list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })) })
-  expect(seen).toEqual(['c', 'a'])
-  expect(container.querySelector('[aria-selected="true"]')?.textContent).toBe('a')
   act(() => { root.unmount() })
 })

@@ -13,11 +13,14 @@ interface Jobs {
   kill(id: string, caller: string, reason?: string): unknown
   readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
 }
-/** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
+/** What the Executor uses of DSH's subagents: supports both DSH 0.2.2 `SubagentRuntime` (`listDescendants`, `waitForTreeWork`, `drainDescendants`) and `listChildren`/`waitForChildren`/`drainChildren`. */
 interface Subagents {
-  waitForChildren(parent: Agent): Promise<boolean>
-  listChildren(parentSessionId: string): Promise<readonly { id: string }[]>
-  drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
+  waitForChildren?(parent: Agent): Promise<boolean>
+  waitForTreeWork?(root: Agent): Promise<boolean>
+  listChildren?(parentSessionId: string): Promise<readonly { id: string }[]>
+  listDescendants?(rootSessionId: SessionId): Promise<readonly { id: string; kind?: string }[]>
+  drainChildren?(parent: Agent, childIds: readonly string[]): Promise<void>
+  drainDescendants?(parents: readonly Agent[]): Promise<void>
 }
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
@@ -49,7 +52,12 @@ const joins = new WeakMap<Agent, Promise<boolean>>()
 function childrenEnd(subagents: Subagents, agent: Agent): Promise<boolean> {
   let join = joins.get(agent)
   if (!join) {
-    join = subagents.waitForChildren(agent).finally(() => { joins.delete(agent) })
+    const work = typeof subagents.waitForChildren === 'function'
+      ? subagents.waitForChildren(agent)
+      : typeof subagents.waitForTreeWork === 'function'
+        ? subagents.waitForTreeWork(agent)
+        : Promise.resolve(false)
+    join = work.finally(() => { joins.delete(agent) })
     joins.set(agent, join)
   }
   return join
@@ -61,6 +69,76 @@ const named = (job: { id: string; label?: string }) => { const line = job.label?
 export const runningJobs = (ctx: Context, sessionId: string, except?: ReadonlySet<string>): { id: string; name: string }[] => {
   const jobs = registry(ctx)
   return jobs ? owned(jobs, sessionId, except).map(job => ({ id: job.id, name: named(job) })) : []
+}
+
+export interface WorkerJobSnapshot {
+  id: string
+  label: string
+  status: string
+  running: boolean
+  leftToPerson: boolean
+}
+
+/** Lists all shell jobs owned by `sessionId` for read-only inspection in the task panel. */
+export function inspectSessionJobs(ctx: Context, sessionId: string, left?: ReadonlySet<string>): WorkerJobSnapshot[] {
+  const jobs = registry(ctx)
+  if (!jobs || typeof jobs.list !== 'function') return []
+  try {
+    return jobs.list(sessionId)
+      .filter(job => job.owner === sessionId)
+      .map(job => ({
+        id: job.id,
+        label: job.label?.split('\n')[0]?.trim() || job.id,
+        status: job.status,
+        running: running(job.status),
+        leftToPerson: !!left?.has(job.id),
+      }))
+  } catch {
+    return []
+  }
+}
+
+export interface WorkerSubagentSnapshot {
+  id: string
+  status: string
+  running: boolean
+  model?: string
+}
+
+/** Counts active child subagents currently running under `sessionId` in memory. */
+export function activeSubagentCount(ctx: Context, sessionId: string): number {
+  const all = (ctx.agents as { list?: () => readonly Agent[] } | undefined)?.list?.() ?? []
+  return all.filter(agent => {
+    const parent = (agent.session?.header as { parentSession?: string } | undefined)?.parentSession
+    return parent === sessionId && agent.status === 'running'
+  }).length
+}
+
+/** Lists child subagent sessions spawned by `sessionId` for read-only inspection in the task panel. */
+export async function inspectSessionSubagents(ctx: Context, sessionId: string): Promise<WorkerSubagentSnapshot[]> {
+  const subagents = subagentsOf(ctx)
+  let listed: string[] = []
+  if (typeof subagents?.listDescendants === 'function') {
+    const rows = await subagents.listDescendants(sessionId as SessionId).catch(() => [])
+    listed = rows.filter(row => row.kind !== 'diagnostic').map(row => row.id)
+  } else if (typeof subagents?.listChildren === 'function') {
+    const rows = await subagents.listChildren(sessionId).catch(() => [])
+    listed = rows.map(row => row.id)
+  }
+  const all = (ctx.agents as { list?: () => readonly Agent[] } | undefined)?.list?.() ?? []
+  const inMemory = all
+    .filter(agent => (agent.session?.header as { parentSession?: string } | undefined)?.parentSession === sessionId)
+    .map(agent => agent.id)
+  const ids = [...new Set([...listed, ...inMemory])]
+  return ids.map(id => {
+    const agent = ctx.agents?.get?.(id as SessionId)
+    const status = agent ? agent.status : 'ended'
+    const header = agent?.session?.requestHeader?.()
+    const model = header?.config?.model
+      ? header.config.provider ? `${header.config.provider}/${header.config.model}` : header.config.model
+      : undefined
+    return { id, status, running: status === 'running', ...(model ? { model } : {}) }
+  })
 }
 
 /**
@@ -141,10 +219,20 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
-  // The catalog lists every subagent the Session had; one that ended has no agent.
-  const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
+  const rows = typeof subagents.listDescendants === 'function'
+    ? await subagents.listDescendants(agent.id).catch(() => [])
+    : typeof subagents.listChildren === 'function'
+      ? await subagents.listChildren(agent.id).catch(() => [])
+      : []
+  const live = rows.filter(child => (child as { kind?: string }).kind !== 'diagnostic').map(child => child.id)
+    .filter(id => ctx.agents.get(id as SessionId))
   if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
+  const drain = typeof subagents.drainChildren === 'function'
+    ? subagents.drainChildren(agent, live)
+    : typeof subagents.drainDescendants === 'function'
+      ? subagents.drainDescendants([agent])
+      : Promise.resolve()
+  try { await until(drain, undefined, DRAIN_LIMIT_MS) }
   finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })

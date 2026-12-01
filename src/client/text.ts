@@ -61,3 +61,24 @@ export function fullTime(value: string | undefined, lang: string): string {
   const date = new Date(value ?? '')
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString(timeLocale(lang))
 }
+
+/** Formats elapsed runtime milliseconds into compact human-readable form (e.g. `18s`, `2m 14s`, `1h 05m`). */
+export function formatDuration(ms: number | undefined): string {
+  if (!ms || ms <= 0) return ''
+  const totalSeconds = Math.max(1, Math.round(ms / 1000))
+  if (totalSeconds < 60) return `${totalSeconds}s`
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (minutes < 60) return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const remMinutes = minutes % 60
+  return remMinutes > 0 ? `${hours}h ${remMinutes}m` : `${hours}h`
+}
+
+/** Formats token counts compactly (`840`, `12.4k`, `1.25M`). */
+export function formatTokens(count: number | undefined): string {
+  if (!count || count <= 0) return '0'
+  if (count < 1000) return String(count)
+  if (count < 1_000_000) return `${(count / 1000).toFixed(1).replace(/\.0$/, '')}k`
+  return `${(count / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`
+}

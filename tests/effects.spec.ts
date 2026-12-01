@@ -23,8 +23,8 @@ beforeEach(() => {
   effects = new Effects(store, board, () => clock)
   effects.start()
 })
-afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
-const relay = (text: string) => ({ text })
+afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+const relay = (text: string) => ({ sessionId: 'router-main', text })
 
 it('runs an effect queued inside a transaction once it commits, and none from a transaction that rolled back', async () => {
   const run = vi.fn(async () => {})
@@ -38,7 +38,7 @@ it('runs an effect queued inside a transaction once it commits, and none from a 
 
 it('keeps one effect per key with the latest payload, and runs it again when a new payload arrives while it runs', async () => {
   const hold = deferred()
-  const run = vi.fn(async (payload: { text: string }) => { if (payload.text === 'first') await hold.promise })
+  const run = vi.fn(async (payload: { sessionId: string; text: string }) => { if (payload.text === 'first') await hold.promise })
   effects.handle('relay', run)
   effects.enqueue('relay', 'k', relay('first'))
   await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
@@ -86,7 +86,7 @@ it('retries a failed effect after a delay that doubles up to its maximum, and re
   let fail = true
   const run = vi.fn(async () => { if (fail) throw new Error('session busy') })
   effects.handle('notice', run, { retry: [1000, 3000] })
-  effects.enqueue('notice', 'prompts', { value: { prompt_config_saved: 2 }, summary: 'Prompt configuration saved' })
+  effects.enqueue('notice', 'router-main:state', { sessionId: 'router-main', value: { step: 2 }, summary: 'State updated' })
   await effects.idle()
   expect(health.notice).toMatchObject({ state: 'ready', detail: '1 waiting since 2026-09-09T00:00:00.000Z' })
   for (const wait of [1000, 2000, 3000, 3000]) {
@@ -113,7 +113,7 @@ it('starts nothing once drained, keeps what waits and what shutdown cut short, a
   hold.resolve(); await drained
   const next = new Effects(store, new HealthBoard(), () => clock)
   next.start()
-  const run = vi.fn(async (_payload: { text: string }, _key: string) => {})
+  const run = vi.fn(async (_payload: { sessionId: string; text: string }, _key: string) => {})
   next.handle('relay', run)
   await next.idle()
   expect(run.mock.calls.map(([, key]) => key)).toEqual(['cut', 'later'])
@@ -136,7 +136,7 @@ it('lets a handler defer an effect without a failure, until a later dispatch aft
 
 it('runs an ordered kind one at a time in the order queued, and holds the later effects while an earlier one fails', async () => {
   const failing = new Set(['first'])
-  const run = vi.fn(async (_payload: { text: string }, key: string) => { if (failing.has(key)) throw new Error('offline') })
+  const run = vi.fn(async (_payload: { sessionId: string; text: string }, key: string) => { if (failing.has(key)) throw new Error('offline') })
   effects.handle('relay', run, { ordered: true, limit: () => 4, retry: [1000, 1000] })
   effects.enqueue('relay', 'first', relay('a')); effects.enqueue('relay', 'second', relay('b'))
   await effects.idle()
@@ -159,7 +159,7 @@ it('keeps a quiet kind\'s failures out of its health, and asks no limit while no
 
 it('keeps an effect cancelled and queued again while its first run goes on, which the first run does not end', async () => {
   const hold = deferred<void>()
-  const run = vi.fn(async (_payload: { text: string }, _key: string) => { if (run.mock.calls.length === 1) await hold.promise })
+  const run = vi.fn(async (_payload: { sessionId: string; text: string }, _key: string) => { if (run.mock.calls.length === 1) await hold.promise })
   effects.handle('relay', run)
   effects.enqueue('relay', 'k', relay('first'))
   await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
@@ -183,7 +183,7 @@ it('queues an effect after a restart behind the ones that waited, for a kind tha
   const next = new Effects(store, new HealthBoard(), () => clock)
   next.enqueue('relay', 'third', relay('c'))
   next.start()
-  const run = vi.fn(async (_payload: { text: string }, _key: string) => {})
+  const run = vi.fn(async (_payload: { sessionId: string; text: string }, _key: string) => {})
   next.handle('relay', run, { ordered: true })
   await next.idle()
   expect(run.mock.calls.map(([, key]) => key)).toEqual(['first', 'second', 'third'])

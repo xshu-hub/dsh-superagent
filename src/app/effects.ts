@@ -15,10 +15,10 @@ export interface EffectPayloads {
   launch: { ticketId: string; assignmentId: string }
   /** Hand a ticket's waiting Inputs to its running Assignment; the key is the Ticket ID. */
   delivery: { ticketId: string }
-  /** Steer a report or a candidate into the main Session; the key is the request ID. */
-  relay: { text: string }
-  /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */
-  notice: { value: Record<string, unknown>; summary: string }
+  /** Steer a report or a candidate into a Router Session; the key is the request ID. */
+  relay: { sessionId: string; text: string }
+  /** Inject a notice into a Router Session without waking it; the key names what it reports. */
+  notice: { sessionId: string; value: Record<string, unknown>; summary: string }
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */
   reply: Record<string, never>
 }
@@ -108,8 +108,8 @@ export class Effects {
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.
         const rows = (handler.ordered
           ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
-          : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
-            .all(kind, this.now(), 16 + running.size)) as unknown as Row[]
+          : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq')
+            .all(kind, this.now())) as unknown as Row[]
         const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key))
         let room = ready.length ? handler.limit() - running.size : 0
         for (const row of ready) {

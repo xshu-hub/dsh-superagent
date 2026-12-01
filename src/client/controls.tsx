@@ -1,9 +1,7 @@
 /**
  * Context-free UI primitives styled with `--dsw-alias-*` tokens.
- * Mirrors DSH ui-primitives markup and keyboard behavior without coupling to its internal package API.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type KeyboardEvent,
-  type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(' ')
@@ -15,39 +13,38 @@ const ICON_PATHS = {
   'chevron-up': 'M5 15l7-7 7 7',
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4',
   question: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01',
-  plus: 'M12 5v14M5 12h14',
-  trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
   refresh: 'M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5',
   clock: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2',
-  history: 'M3.5 12a8.5 8.5 0 1 0 2.5-6M3.5 4v4h4M12 8v4l3 2',
   shield: 'M12 3l7 3v6c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6z',
   decision: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8.5 12.5l2.5 2.5 4.5-5',
   message: 'M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H10l-5 4V6a1 1 0 0 1 1-1z',
   inbox: 'M4 13l2.5-8h11l2.5 8M4 13v6h16v-6M4 13h5l1 2h4l1-2h5',
   hash: 'M10 4L8 20M16 4l-2 16M5 9h15M4 15h15',
-  filter: 'M4 5h16l-6 7.5V18l-4 2v-7.5z',
-  user: 'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM4 20c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5',
   close: 'M6 6l12 12M18 6L6 18',
   settings: 'M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4',
   external: 'M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5',
   session: 'M4 5h16v14H4zM8 10l3 2-3 2M13 15h3',
   stop: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5h5v5h-5z',
-  pause: 'M9 6v12M15 6v12',
-  play: 'M8 5l11 7-11 7z',
-  unsubscribe: 'M6 16v-5a6 6 0 0 1 10-4.5M18 11v5l2 2H8M10 20h4M4 4l16 16',
   dismiss: 'M4 4l16 16M9.9 5.2A9 9 0 0 1 21 12a12 12 0 0 1-2.4 3.2M6.3 6.4A12 12 0 0 0 3 12c2 4 5.5 6 9 6 1.4 0 2.7-.3 3.9-.9',
-  pull: 'M7 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM7 8v8M7 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM17 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM17 16V9a2 2 0 0 0-2-2h-4M13 5l-2 2 2 2',
-  copy: 'M9 9h10v11H9zM5 15V4h10',
   review: 'M9 4h6v3H9zM7 5H5v15h14V5h-2M9 13l2 2 4-4',
   ask: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01',
   alert: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7.5v5.5M12 16.5h.01',
   running: 'M12 3a9 9 0 1 0 9 9',
   blocked: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM5.6 5.6l12.8 12.8',
   queue: 'M4 6h16M4 12h16M4 18h10',
+  list: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
+  'list-todo': 'M3.5 5.5l1.5 1.5 3-3M11 6h9M3.5 12l1.5 1.5 3-3M11 12h9M4 18h16',
+  filter: 'M3 5h18M6 12h12M10 19h4',
+  folder: 'M3 6.5A1.5 1.5 0 0 1 4.5 5h4.2l2 2H19.5A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z',
+  maximize: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
+  check: 'M5 12.5l4.5 4.5L19 7.5',
+  bot: 'M12 3v3M7 8h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-6a3 3 0 0 1 3-3zM9.5 13h.01M14.5 13h.01',
   board: 'M4 5h4v14H4zM10 5h4v10h-4zM16 5h4v12h-4z',
-  list: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
   panel: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM15 5v14',
   spark: 'M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z',
+  branch: 'M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9',
+  file: 'M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6',
+  cpu: 'M9 9h6v6H9zM4 9h2M4 15h2M18 9h2M18 15h2M9 4v2M15 4v2M9 18v2M15 18v2M6 6h12v12H6z',
 } as const satisfies Record<string, string>
 export type IconName = keyof typeof ICON_PATHS
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
@@ -66,79 +63,6 @@ export function Button({ variant = 'ghost', size = 'md', icon, className, childr
 export type TagTone = 'outline' | 'neutral' | 'quiet' | 'success' | 'info' | 'warning' | 'danger'
 export function Tag({ tone = 'outline', title, children }: { tone?: TagTone; title?: string; children: ReactNode }) {
   return <span className="dt-tag" data-tone={tone} title={title}>{children}</span>
-}
-
-export function Pill({ active, icon, onClick, children }: { active: boolean; icon?: ReactNode; onClick: () => void; children: ReactNode }) {
-  return <button type="button" className={cx('dt-pill', active && 'dt-pill-active')} aria-pressed={active}
-    onClick={onClick}>{icon}{children}</button>
-}
-
-function walk<V extends string>(event: KeyboardEvent, values: readonly V[], value: V, onChange: (next: V) => void) {
-  const index = values.indexOf(value)
-  const steps: Record<string, number> = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: values.length - 1 }
-  const next = steps[event.key]
-  if (next === undefined) return
-  event.preventDefault()
-  const target = values[(next + values.length) % values.length]!
-  if (target !== value) onChange(target)
-  const list = event.currentTarget as HTMLElement
-  requestAnimationFrame(() => list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus())
-}
-interface TabItem<V extends string> { value: V; label: string; id: string; panelId: string }
-/** Page-level tab bar that re-emits `onChange` when clicking the active tab so callers can reset to the tab root. */
-export function SegmentedTabs<V extends string>({ items, value, onChange, label, className }: {
-  items: readonly TabItem<V>[]; value: V; onChange: (next: V) => void; label: string; className?: string
-}) {
-  const list = useRef<HTMLDivElement>(null)
-  const [more, setMore] = useState<'start' | 'end' | 'both'>()
-  const measure = useCallback(() => {
-    const element = list.current
-    if (!element) return
-    const start = element.scrollLeft > 1, end = element.scrollLeft + element.clientWidth < element.scrollWidth - 1
-    setMore(start && end ? 'both' : start ? 'start' : end ? 'end' : undefined)
-  }, [])
-  // Observe both the tablist container (pane resize) and individual tabs (locale label changes).
-  useEffect(() => {
-    measure()
-    if (!list.current || typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
-    observer.observe(list.current)
-    for (const tab of list.current.children) observer.observe(tab)
-    return () => { observer.disconnect() }
-  }, [measure, items.length])
-  return <div ref={list} role="tablist" aria-label={label} className={cx('dt-tabs', className)} data-more={more} onScroll={measure}
-    style={{ gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` }} onKeyDown={event => walk(event,
-      items.map(item => item.value), value, onChange)}>
-    {items.map(item => <button key={item.value} type="button" role="tab" id={item.id} aria-controls={item.panelId}
-      aria-selected={item.value === value}
-      tabIndex={item.value === value ? 0 : -1} className="dt-tab" onClick={() => onChange(item.value)}>{item.label}</button>)}
-  </div>
-}
-export function SegmentedControl<V extends string>({ options, value, onChange, label, disabled, className }: {
-  options: readonly { value: V; label: string; title?: string }[]; value: V; onChange: (next: V) => void; label: string; disabled?: boolean
-  className?: string
-}) {
-  return <div role="tablist" aria-label={label} className={cx('dt-segmented', className)}
-    style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
-    onKeyDown={event => { if (!disabled) walk(event, options.map(option => option.value), value, onChange) }}>
-    {options.map(option => <button key={option.value} type="button" role="tab" aria-selected={option.value === value}
-      tabIndex={option.value === value ? 0 : -1}
-      title={option.title} disabled={disabled} className="dt-segment"
-        onClick={() => { if (option.value !== value) onChange(option.value) }}>{option.label}</button>)}
-  </div>
-}
-
-export function Input({ icon, className, ...rest }: { icon?: ReactNode; className?: string } & InputHTMLAttributes<HTMLInputElement>) {
-  return <span className={cx('dt-input', className)}>{icon !== undefined && <span
-    className="dt-input-icon">{icon}</span>}<input {...rest} /></span>
-}
-
-export function Switch({ checked, onChange, label,
-  className }: { checked: boolean; onChange: (next: boolean) => void; label: string; className?: string }) {
-  return <button type="button" role="switch" aria-checked={checked} aria-label={label} className={cx('dt-switch', className)}
-    onClick={() => onChange(!checked)}>
-    <span className="dt-switch-thumb" />
-  </button>
 }
 
 export type DotState = 'done' | 'warning' | 'ongoing' | 'error' | 'idle'
@@ -174,7 +98,6 @@ export function DisclosureRow({ icon, title, open, onToggle, collapsedContent, c
 
 const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
 function trapTab(event: globalThis.KeyboardEvent, dialog: HTMLElement) {
-  // Query `*` and filter so elements stay in document order across all DOM implementations.
   const items = [...dialog.querySelectorAll<HTMLElement>('*')].filter(element => element.matches(FOCUSABLE))
   const first = items[0], last = items.at(-1), active = document.activeElement
   const target = event.shiftKey ? last : first
@@ -189,7 +112,6 @@ export function Modal({ open, onClose, title, closeLabel, description, footer, c
   children?: ReactNode
 }) {
   const dialog = useRef<HTMLDivElement>(null)
-  // Keep `onClose` in a ref so parent re-renders (e.g., background polls) do not re-run the effect and reset focus.
   const close = useRef(onClose)
   close.current = onClose
   useEffect(() => {
@@ -251,4 +173,82 @@ export function InfoTip({ text, icon = 'question', warn }: { text: string; icon?
     {open && createPortal(<span ref={bubble} role="tooltip" className="dt-tooltip" style={{ visibility: 'hidden' }}>{text}</span>,
       document.body)}
   </>
+}
+
+/** Multica-aligned SVG status geometry (`viewBox="0 0 14 14"`, pie-wedge progress inside outer ring). */
+export type KanbanStatusKey = 'todo' | 'in_progress' | 'in_review' | 'blocked' | 'done'
+
+function piePath(progress: number): string {
+  const cx = 7, cy = 7, r = 3.5
+  const angle = 2 * Math.PI * progress
+  const endX = cx + r * Math.sin(angle)
+  const endY = cy - r * Math.cos(angle)
+  const largeArc = progress > 0.5 ? 1 : 0
+  return `M${cx},${cy} L${cx},${cy - r} A${r},${r} 0 ${largeArc},1 ${endX.toFixed(2)},${endY.toFixed(2)} Z`
+}
+
+export function StatusIcon({ status, size = 14 }: { status: KanbanStatusKey; size?: number }) {
+  return <svg className="dt-status-icon" data-status={status} width={size} height={size} viewBox="0 0 14 14" fill="none" aria-hidden="true">
+    <circle cx={7} cy={7} r={6} stroke="currentColor" strokeWidth={1.5} />
+    {status === 'in_progress' && <path d={piePath(0.5)} fill="currentColor" />}
+    {status === 'in_review' && <path d={piePath(0.75)} fill="currentColor" />}
+    {status === 'done' && <>
+      <circle cx={7} cy={7} r={6} fill="currentColor" />
+      <path d="M10.95 4.25a.85.85 0 0 1 0 1.2l-5 5a.85.85 0 0 1-1.2 0l-2-2a.85.85 0 0 1 1.2-1.2L5.35 8.65l4.4-4.4a.85.85 0 0 1 1.2 0Z" fill="#ffffff" />
+    </>}
+    {status === 'blocked' && <line x1={4.53} y1={4.53} x2={9.47} y2={9.47} stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" />}
+  </svg>
+}
+
+/** Multica-aligned 3-bar severity / urgent interrupt badge (`viewBox="0 0 16 16"`). */
+export type CardPriorityLevel = 'urgent' | 'high' | 'medium'
+
+export function PriorityIcon({ priority, size = 14 }: { priority: CardPriorityLevel; size?: number }) {
+  if (priority === 'urgent') {
+    return <svg className="dt-priority-icon" data-priority="urgent" width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x={2} y={2} width={12} height={12} rx={3} fill="currentColor" />
+      <line x1={8} y1={5} x2={8} y2={8.6} stroke="#ffffff" strokeWidth={1.7} strokeLinecap="round" />
+      <circle cx={8} cy={11} r={0.95} fill="#ffffff" />
+    </svg>
+  }
+  const filled = priority === 'high' ? 3 : 2
+  const heights = [6, 9, 12]
+  return <svg className="dt-priority-icon" data-priority={priority} width={size} height={size} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    {heights.map((height, index) => <rect key={height} x={2 + index * 4.25} y={14 - height} width={3.5} height={height} rx={1}
+      opacity={index < filled ? 1 : 0.3} />)}
+  </svg>
+}
+
+const AVATAR_TONES = ['amber', 'indigo', 'emerald', 'slate'] as const
+
+function hashTone(seed: string): (typeof AVATAR_TONES)[number] {
+  let sum = 0
+  for (let index = 0; index < seed.length; index++) sum = (sum * 31 + seed.charCodeAt(index)) | 0
+  return AVATAR_TONES[Math.abs(sum) % AVATAR_TONES.length]!
+}
+
+/** Circular agent avatar badge modeled after Multica's `ActorAvatar`. */
+export function AgentAvatar({ seed, size = 18 }: { seed: string; size?: number }) {
+  const tone = hashTone(seed)
+  const glyph = seed.trim().replace(/^[^a-zA-Z0-9\u4e00-\u9fa5]+/, '').slice(0, 1).toUpperCase()
+  return <span className="dt-agent-avatar" data-tone={tone} style={{ width: size, height: size }} aria-hidden="true">
+    {glyph && tone === 'indigo' ? <span>{glyph}</span> : <Icon name={tone === 'amber' ? 'spark' : 'bot'} size={Math.max(10, size - 6)} />}
+  </span>
+}
+
+/** Overlapping circular avatar stack (`-space-x-1.5`) with `+N` overflow badge for active agents. */
+export function AgentAvatarStack({ seeds, size = 18, max = 3 }: { seeds: readonly string[]; size?: number; max?: number }) {
+  const visible = seeds.slice(0, max)
+  const extra = seeds.length - visible.length
+  return <span className="dt-avatar-stack" aria-hidden="true">
+    {visible.map((seed, index) => <span key={`${seed}-${index}`} className="dt-avatar-ring">
+      <AgentAvatar seed={seed} size={size} />
+    </span>)}
+    {extra > 0 && <span className="dt-avatar-more">+{extra}</span>}
+  </span>
+}
+
+/** Single-line activity label with subtle sweeping highlight while an agent is actively running. */
+export function ShimmerText({ active = true, children }: { active?: boolean; children: string }) {
+  return <span className={active ? 'dt-shimmer dt-shimmer-active' : 'dt-shimmer'}>{children}</span>
 }

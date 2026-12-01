@@ -1,5 +1,5 @@
 /**
- * Process environment and CLI shims that bind git and lark-cli to the deployment's accounts and block disallowed commands.
+ * Process environment and CLI shims that isolate worker git configuration and block disallowed commands.
  * Variables read by workers avoid `KEY|PASSWORD|SECRET|TOKEN` in their names because DSH strips credential-shaped variables from child environments.
  * Provides default-path guardrails rather than an OS-level security boundary, as workers run under the operator's OS user.
  */
@@ -15,8 +15,8 @@ const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
 const WIN_MARKER = 'rem Written by dsh-superagent on every start; edits are lost.'
 /** Markers of files written under the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), which `dsh-superagent` owns and replaces too. */
 const LEGACY_MARKERS = ['dsh-tag', 'dsh-go', 'dsh-freelancer'].map(name => `# Written by ${name} on every start; edits are lost.`)
-/** Commands workers need, which `blockedCommands` cannot block: the shims and git. */
-export const WORKER_COMMANDS: readonly string[] = ['git', 'lark-cli']
+/** Commands workers need, which `blockedCommands` cannot block: git. */
+export const WORKER_COMMANDS: readonly string[] = ['git']
 export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bin')
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
@@ -72,11 +72,10 @@ async function own(file: string, text: string, mode = 0o644): Promise<void> {
 }
 
 /**
- * Atomically writes worker CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
- * Each shim strips the shim directory from PATH before exec so wrapper scripts resolving `lark-cli` by name reach the real binary.
+ * Atomically writes blocked-command CLI shims and the isolated git configuration file into the state directory, refusing to overwrite foreign files.
  */
-export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' | 'feishu'>, blockedCommands: readonly string[]): Promise<void> {
-  const { stateDir, feishu } = deployment
+export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir'>, blockedCommands: readonly string[]): Promise<void> {
+  const { stateDir } = deployment
   const dir = workerBin(stateDir)
   const win32 = process.platform === 'win32'
   await mkdir(dir, { recursive: true })
@@ -92,18 +91,9 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     await rename(temporary, join(dir, filename))
     kept.add(filename)
   }
-  const withoutShims = [
-    `self=${shellQuote(dir)}`, 'rest=', 'IFS=:', 'set -f',
-    'for entry in $PATH; do [ "$entry" = "$self" ] || rest="${rest:+$rest:}$entry"; done',
-    'set +f', 'unset IFS', 'PATH=$rest', 'export PATH',
-  ].join('\n')
-  const run = (program: string): string => win32
-    ? `setlocal\r\nset "PATH=%PATH:${dir};=%"\r\nset "PATH=%PATH:;${dir}=%"\r\ncall "${program}" %*\r\nexit /b %ERRORLEVEL%`
-    : `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => win32
     ? `echo ${batchEscape(message)} 1>&2\r\nexit /b 1`
     : `echo ${shellQuote(message)} >&2\nexit 1`
-  await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
     await shim(name, fail(`${name} is blocked in this installation.`))
   }

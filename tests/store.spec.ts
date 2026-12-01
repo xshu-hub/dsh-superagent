@@ -13,7 +13,7 @@ import { SettingsSchema } from '../src/policy.ts'
 
 let directory: string
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'orchestrator-store-')) })
-afterEach(() => { rmSync(directory, { recursive: true, force: true }) })
+afterEach(() => { rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
 
 it('refuses databases newer than this build and rolls back failed atomic work', () => {
   const path = join(directory, 'orchestrator.sqlite')
@@ -166,7 +166,7 @@ it('reports an action that fails after a commit, runs the others, and keeps what
   const store = new Store(join(directory, 'orchestrator.sqlite'), error => { reported.push(error) })
   const ran: string[] = []
   const value = store.atomic(() => {
-    store.set(KV.runtime.masterId, 'm')
+    store.set(KV.sessions.prompts('s1'), [1])
     store.afterCommit(() => { throw new Error('cancel failed') })
     store.afterCommit(() => { ran.push('next') })
     return 'done'
@@ -174,7 +174,7 @@ it('reports an action that fails after a commit, runs the others, and keeps what
   expect(value).toBe('done')
   expect(ran).toEqual(['next'])
   expect(reported).toEqual([new Error('cancel failed')])
-  expect(store.get(KV.runtime.masterId)).toBe('m')
+  expect(store.get(KV.sessions.prompts('s1'))).toEqual([1])
   store.close()
 })
 
@@ -193,8 +193,8 @@ it('keeps the settings as versions: the current settings are the snapshot of the
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   expect(store.settings()).toEqual(SettingsSchema.parse({}))
   store.saveSettings({ ...store.settings(), paused: true }, { source: 'panel', block: 'pause', policyVersion: 'v', policyChanged: false, notified: [] })
-  store.saveSettings({ ...store.settings(), executor: { ...store.settings().executor, maxWorkers: 5 } })
-  expect(store.settings()).toMatchObject({ paused: true, executor: { maxWorkers: 5 } })
+  store.saveSettings({ ...store.settings(), executor: { ...store.settings().executor, prepare: 'git status' } })
+  expect(store.settings()).toMatchObject({ paused: true, executor: { prepare: 'git status' } })
   expect(store.settingsHistory().map(version => [version.revision, version.source])).toEqual([[2, 'internal'], [1, 'panel']])
   expect([store.get(KV.settings.revision), store.blockRevision('pause'), store.keys('settings').filter(name => name === 'settings')]).toEqual([2, 1, []])
   store.close()

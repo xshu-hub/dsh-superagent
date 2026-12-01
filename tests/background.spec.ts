@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { expect, it, vi } from 'vitest'
-import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
+import { inspectSessionJobs, inspectSessionSubagents, stopSubagents, untilQuiet } from '../src/executor/background.ts'
 import { jobRegistry } from './fixtures/host.ts'
 
 /** A context with DSH's job registry and subagents, and an idle worker agent with one live subagent, `child-1`. */
@@ -74,4 +74,31 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
     await stopping
   } finally { vi.useRealTimers() }
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+})
+
+it('inspects subagents via DSH SubagentRuntime listDescendants and tolerates cold or missing sessions', async () => {
+  const child = {
+    id: 'sub-live',
+    status: 'running',
+    session: { requestHeader: () => ({ config: { provider: 'deepseek', model: 'deepseek-chat' } }) },
+  }
+  const subagents = {
+    listDescendants: vi.fn(async (rootId: string) => {
+      if (rootId === 'worker-cold') throw new Error('SessionQueryError: catalog not found')
+      return [
+        { id: 'sub-live', kind: 'child' },
+        { id: 'sub-diag', kind: 'diagnostic' },
+      ]
+    }),
+  }
+  const ctx = {
+    get: (name: string) => name === 'subagents' ? subagents : undefined,
+    agents: { get: (id: string) => id === 'sub-live' ? child : undefined, list: () => [] },
+  } as unknown as Context
+
+  expect(await inspectSessionSubagents(ctx, 'worker-t1')).toEqual([
+    { id: 'sub-live', status: 'running', running: true, model: 'deepseek/deepseek-chat' },
+  ])
+  expect(await inspectSessionSubagents(ctx, 'worker-cold')).toEqual([])
+  expect(inspectSessionJobs(ctx, 'worker-cold')).toEqual([])
 })

@@ -1,10 +1,9 @@
-/** Context-aware shared UI widgets: page/section headers, timestamps, Markdown rendering, and confirmation actions. */
-import { Fragment, useState, type ReactNode } from 'react'
+/** Context-aware read-only UI widgets: headers, timestamps, Markdown rendering, and DSH Session navigation buttons. */
+import { Fragment, type ReactNode } from 'react'
 import type { SetupProblem } from '../setup.ts'
-import { Button, Icon, InfoTip, Modal, StateDot, type DotState, type IconName } from './controls.tsx'
-import { inlines, linkify, markdownBlocks, type Inline } from './markdown.ts'
-import { useAction, usePanel, usePanelData } from './provider.tsx'
-import { settingsRoute, type SettingsGroup } from './route.ts'
+import { Button, Icon, InfoTip, StateDot, type DotState, type IconName } from './controls.tsx'
+import { inlines, markdownBlocks, type Inline } from './markdown.ts'
+import { usePanel } from './provider.tsx'
 import { errorText, fullTime, readableMarkers, setupText, when } from './text.ts'
 
 const external = { target: '_blank', rel: 'noopener noreferrer' } as const
@@ -21,14 +20,13 @@ export function SetupMessage({ problem, lead }: { problem: Pick<SetupProblem, 'c
     {problem.values.output && <span className="dt-detail dt-mono dt-clamp">{problem.values.output}</span>}
   </>
 }
-export function Section({ title, count, children, action, hint, badge, icon }: {
-  title: string; count?: number | string; children: ReactNode; action?: ReactNode; hint?: string; badge?: ReactNode; icon?: IconName
+export function Section({ title, count, children, hint, icon }: {
+  title: string; count?: number | string; children: ReactNode; hint?: string; icon?: IconName
 }) {
   return <section className="dt-section">
     <h2 className="dt-section-title">
       {icon && <span className="dt-section-icon"><Icon name={icon} size={14} /></span>}<span className="dt-section-name">{title}</span>
-      {count !== undefined && <span className="dt-count">{count}</span>}{hint && <InfoTip text={hint} />}{badge}
-      {action && <span style={{ marginLeft: 'auto' }}>{action}</span>}
+      {count !== undefined && <span className="dt-count">{count}</span>}{hint && <InfoTip text={hint} />}
     </h2>
     {children}
   </section>
@@ -58,49 +56,14 @@ export function MarkdownLite({ text }: { text: string }) {
     return block.ordered ? <ol key={index}>{items}</ol> : <ul key={index}>{items}</ul>
   })}</div>
 }
-function MoreToggle({ open, onToggle }: { open: boolean; onToggle: () => void }) {
-  const { t } = usePanel()
-  return <button type="button" className="dt-textlink dt-more" aria-expanded={open} onClick={onToggle}>{open ? t('collapse')
-    : t('expand')}</button>
-}
-export function ClampText({ text }: { text: string }) {
-  const [open, setOpen] = useState(false)
-  const long = text.length > 480 || text.split('\n').length > 8
-  return <>
-    <div className={long && !open ? 'dt-event-text dt-clamp-8' : 'dt-event-text'}><Inlines parts={linkify(text)} /></div>
-    {long && <MoreToggle open={open} onToggle={() => setOpen(!open)} />}
-  </>
-}
 
-export function ConfirmButton({ label, title, message, onConfirm, variant = 'ghost', icon }: {
-  label: string; title: string; message: string; onConfirm: () => Promise<unknown>; variant?: 'ghost' | 'outline'; icon?: IconName
-}) {
-  const { t } = usePanel()
-  const [open, setOpen] = useState(false)
-  const confirm = useAction(onConfirm)
-  return <>
-    <Button variant={variant} size="sm" icon={icon && <Icon name={icon} size={14} />} onClick={() => setOpen(true)}>{label}</Button>
-    <Modal open={open} onClose={() => setOpen(false)} title={title} closeLabel={t('close')} description={message}
-      footer={<>
-        <Button variant="ghost" onClick={() => setOpen(false)}>{t('cancel')}</Button>
-        <Button variant="primary" disabled={confirm.busy}
-          onClick={() => { void confirm.run().then(done => { if (done) setOpen(false) }) }}>{t('confirm')}</Button>
-      </>} />
-  </>
-}
-export function SessionButton({ sessionId, label,
-  variant = 'ghost' }: { sessionId: string; label?: string; variant?: 'ghost' | 'outline' }) {
+export function SessionButton({ sessionId, label, icon = 'session',
+  variant = 'ghost' }: { sessionId: string; label?: string; icon?: IconName; variant?: 'ghost' | 'outline' }) {
   const { t, openSession, notify } = usePanel()
-  return <Button variant={variant} size="sm" icon={<Icon name="session" size={14} />}
+  return <Button variant={variant} size="sm" icon={<Icon name={icon} size={14} />}
     onClick={() => { openSession(sessionId).catch(error => notify(errorText(error))) }}>{label ?? t('openSession')}</Button>
 }
-export function ExternalLink({ href, children, icon = 'external' }: { href: string; children: ReactNode; icon?: IconName }) {
-  return <a className="dt-inline-link dt-icon-link" href={href} {...external}><Icon name={icon} size={13} />{children}</a>
-}
-export function ActionLink({ href, children, icon = 'external' }: { href: string; children: ReactNode; icon?: IconName }) {
-  return <a className="dt-btn dt-btn-outline dt-btn-sm" href={href} {...external}><span className="dt-btn-icon"><Icon name={icon}
-    size={14} /></span>{children}</a>
-}
+
 export function StageMark({ state, icon, label }: { state: DotState; icon: IconName; label: string }) {
   return <span className="dt-stage" data-state={state}>{state === 'ongoing' ? <StateDot state="ongoing" /> : <Icon name={icon}
     size={14} />}{label}</span>
@@ -110,38 +73,11 @@ export function LoadState({ error, loading }: { error?: Error | undefined; loadi
   if (error) return <p className="dt-error" role="alert">{error.message}</p>
   return loading ? <Hint>{t('loading')}</Hint> : null
 }
-export function LoadMore({ onMore }: { onMore: () => void }) {
-  const { t } = usePanel()
-  return <Button variant="outline" size="sm" icon={<Icon name="chevron-down" size={14} />} onClick={onMore}>{t('loadMore')}</Button>
-}
 
-export function StatusHead({ hint, settings }: { hint: string; settings?: SettingsGroup }) {
-  const { t, navigate } = usePanel()
-  return <div className="dt-status-head">
-    <h2 className="dt-status-title">{t('statusTitle')}<InfoTip text={hint} /></h2>
-    {settings && <Button variant="ghost" size="sm" icon={<Icon name="settings" />}
-      onClick={() => navigate(settingsRoute(settings))}>{t('tab.settings')}</Button>}
-  </div>
-}
 export function PageHead({ title, children }: { title: ReactNode; children?: ReactNode }) {
   const { back, backLabel } = usePanel()
   return <div className="dt-page-head">
     <Button variant="ghost" size="sm" icon={<Icon name="chevron-left" />} onClick={back}>{backLabel}</Button>
     <div className="dt-page-title"><h2>{title}</h2>{children && <span className="dt-actions">{children}</span>}</div>
   </div>
-}
-/** Trigger a host setup re-check and restart, prompting for confirmation when running Assignments would be interrupted. */
-export function CheckSetupButton() {
-  const { t, call, notify, restart } = usePanel()
-  const { running } = usePanelData()
-  const check = async () => { await call('POST setup/check'); notify(t('setupChecking')); restart() }
-  const action = useAction(check)
-  if (running > 0) {
-    const message = t('setupCheckInterrupts', { count: running })
-    return <ConfirmButton variant="outline" icon="refresh" label={t('setupCheck')} title={t('setupCheck')} message={message}
-      onConfirm={check} />
-  }
-  const icon = <Icon name="refresh" size={14} />
-  return <Button variant="outline" size="sm" icon={icon} disabled={action.busy}
-    onClick={() => { void action.run() }}>{t('setupCheck')}</Button>
 }

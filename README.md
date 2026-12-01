@@ -4,17 +4,17 @@
 >
 > We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
 
-dsh-superagent is a proactive coding agent packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It listens to internal DeepSeek Harness conversations (`dsh`) and, optionally, Feishu (`feishu`). When someone allowed asks the agent for work, it opens a Ticket, works on it in its own Executor Session and directory, and answers in the original conversation. A web panel shows what needs a person, live Executor throughput, and a 4-column stage Kanban workbench.
+dsh-superagent is an autonomous multi-ticket coding agent packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). Users select the **Superagent Router** preset directly in any DeepSeek Harness chat conversation (`dsh`) to submit tasks and follow up naturally. When a request is accepted, the Router opens a Ticket, dispatches an isolated Executor Session (`worker-<ticketId>`) in its own working directory, and relays questions and results back into that same Router conversation. Opening **Superagent** in the sidebar shows a pure read-only 4-column stage Kanban board for supervising Ticket progress and jumping into Router or Executor Sessions.
 
-It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
+It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 
 ## Setup
 
-Setup has many steps, so an agent does it with you. Ask your coding agent:
+Setup has only a few steps, and an agent can run it with you. Ask your coding agent:
 
 > Read SETUP.md in this repository and set up dsh-superagent with me.
 
-It asks one short question at a time, shows the full plan once, and then installs and configures everything. [SETUP.md](SETUP.md) is what it follows.
+[SETUP.md](SETUP.md) describes how to create the `superagent` profile, install the bundle, and start the Web server.
 
 ## Documentation
 
@@ -26,9 +26,8 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [003 Execution](docs/003-execution.md)
 - [004 Prompts](docs/004-prompts.md)
 - [005 Panel](docs/005-panel.md)
-- [006 Deployment](docs/006-deployment.md): manual setup, configuration, upgrades and troubleshooting
+- [006 Deployment](docs/006-deployment.md): manual setup, upgrades and troubleshooting
 - [007 Architecture](docs/007-architecture.md)
-- [008 Cookbook](docs/008-cookbook.md): adding a Source
 
 ## Development
 

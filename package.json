@@ -3,7 +3,7 @@
   "version": "0.7.0",
   "private": true,
   "license": "MIT",
-  "description": "A proactive agent packaged as a DSH (DeepSeek Harness) bundle: evaluates Triggers under a Policy, turns authorized requests into Tickets, and executes each in its own DSH Session.",
+  "description": "A proactive coding agent packaged as a DSH (DeepSeek Harness) bundle: select the Superagent Router preset in chat to turn requests into Tickets executed in isolated Worker Sessions, supervised from a read-only Kanban board.",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -13,8 +13,6 @@
       "default": "./lib/index.js"
     },
     "./client": "./lib/client.js",
-    "./dsh-watch": "./lib/dsh-watch.js",
-    "./feishu-watch": "./lib/feishu-watch.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
@@ -26,8 +24,7 @@
     "README.md",
     "LICENSE",
     "THIRD-PARTY-NOTICES.md",
-    "prompts",
-    "skills"
+    "prompts"
   ],
   "dsh": {
     "bundle": {

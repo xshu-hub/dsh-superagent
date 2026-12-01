@@ -1,17 +1,21 @@
 // @vitest-environment jsdom
 import { act, useState, type ComponentType } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
 import { apply } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
-import { SettingsSchema } from '../src/policy.ts'
+import { ticketDetail, ticketSummary } from './fixtures/panel-server.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: () => string }; component: ComponentType<Record<string, unknown>> }
-const t = ((key: keyof typeof zh) => zh[key] ?? key) as never
+const t = ((key: keyof typeof zh, params?: Record<string, unknown>) => {
+  const template = zh[key] ?? key
+  return params ? template.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match) : template
+}) as never
+
 function fixture(listed: string[]) {
   const entries: Entry[] = []
   const dictionaries: Record<string, unknown> = {}
@@ -21,50 +25,67 @@ function fixture(listed: string[]) {
     effect: (effect: () => unknown) => { effect() },
     sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: Object.fromEntries(listed.map(id => [id, {}])) }) }, refresh: vi.fn(async () => {}) },
     uiWorkspace: { openSession: vi.fn() },
-    // Omit config form service so Deployment renders read-only.
-    get: () => undefined,
   }
   apply(ctx as never)
   const entry = (name: string) => entries.find(item => item.options.name === name)!
   return { ctx, entries, dictionaries, main: entry('main'), nav: entry('sidebar.panellist') }
 }
+
 async function render(entry: Entry, props: Record<string, unknown>) {
   const container = document.createElement('div'); document.body.append(container)
   const root = createRoot(container)
   await act(async () => { root.render(<entry.component {...props} />) })
-  for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  for (let i = 0; i < 6; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   return { container, dispose: () => { act(() => { root.unmount() }); container.remove() } }
 }
-const openMaster = async (container: HTMLElement) => {
-  const button = [...container.querySelectorAll('button')].find(item => item.textContent === zh.openMaster)!
-  await act(async () => { button.click() })
+
+async function openRouterThroughPeek(container: HTMLElement) {
+  const peekCard = [...container.querySelectorAll<HTMLElement>('[role="button"], button')]
+    .find(item => item.getAttribute('aria-label') === zh.peekTicket.replace('{title}', '修复回归'))!
+  await act(async () => { peekCard.click() })
+  for (let i = 0; i < 4; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  const routerButton = [...container.querySelectorAll('button')].find(item => item.textContent === zh.openRouterChat)!
+  await act(async () => { routerButton.click() })
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
+
 const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-  const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
-  if (path === 'overview') return Response.json({ problems: [], person: [], executor: { running: 0, queued: 0, maxWorkers: 3, idle: 0 }, flow: { triggers: 0, filtered: 0, judged: 0, accepted: 0, evaluating: 0 }, policyVersion: 'v' })
-  if (path === 'state') return Response.json({ masterId: 'master', settings: SettingsSchema.parse({}), revisions: { policy: 0, eval: 0, executor: 0 }, sources: [], policy_version: 'v', health: {}, outgoing: [], load: { running: 0, queued: 0 },
-    setup: { machine: { stateDir: '/srv/state', worktreeRoot: '/srv/state/worktrees', blockedCommands: [], promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, problem: null, feishuProblem: null, accounts: null } })
+  const address = new URL(url, 'http://127.0.0.1')
+  const path = address.pathname.replace('/orchestrator/api/', '')
+  if (path === 'state') {
+    return Response.json({
+      setup: { problem: null },
+      counts: { todo: 0, inProgress: 1, inReview: 0, blocked: 0, done: 0, activeAgents: 1, backgroundTasks: 0 },
+      health: {},
+    })
+  }
+  if (path === 'tickets') {
+    const state = address.searchParams.get('state')
+    const items = state === 'ended' ? [] : [ticketSummary()]
+    return Response.json({ items, total: items.length, next_offset: null })
+  }
+  if (path.startsWith('tickets/')) return Response.json(ticketDetail())
   return Response.json({ error: 'unavailable' }, { status: 503 })
 }))
+
+beforeEach(() => { sessionStorage.clear() })
 afterEach(() => { vi.unstubAllGlobals() })
 
-it('registers a localized main panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
+it('registers only the localized main Kanban panel and sidebar entry, with no settings or plugin config form', () => {
   const { entries, dictionaries, main, nav } = fixture([])
-  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config'])
-  expect(entries[2]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
+  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist'])
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
   expect(nav.options.label?.()).toBe('Superagent')
 })
 
-it('opens a listed Session through the workspace from the main panel', async () => {
+it('opens a listed Router Session through the workspace from the Kanban peek inspector', async () => {
   serve()
-  const { ctx, main } = fixture(['master'])
+  const { ctx, main } = fixture(['router-1'])
   const view = await render(main, { t })
-  await openMaster(view.container)
-  expect(ctx.uiWorkspace.openSession).toHaveBeenCalledExactlyOnceWith('master')
+  await openRouterThroughPeek(view.container)
+  expect(ctx.uiWorkspace.openSession).toHaveBeenCalledExactlyOnceWith('router-1')
   view.dispose()
 })
 
@@ -72,7 +93,7 @@ it('reports a Session missing from the catalog in the interface language', async
   serve()
   const { ctx, main } = fixture([])
   const view = await render(main, { t })
-  await openMaster(view.container)
+  await openRouterThroughPeek(view.container)
   expect(ctx.uiWorkspace.openSession).not.toHaveBeenCalled()
   expect(document.body.textContent).toContain(zh.sessionNotListed)
   view.dispose()

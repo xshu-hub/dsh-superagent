@@ -4,7 +4,45 @@ import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, polic
 import type { MandateBasis, Thread, Ticket, Trigger } from '../src/core/index.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
-import { feishuKind } from '../src/sources/feishu.ts'
+
+type ChatConfig = {
+  chats: { chatId: string; listen: 'mentions' | 'all' }[]
+  directMessages: boolean
+  otherChats: 'off' | 'mentions'
+}
+
+const feishuKind: SourceKind<ChatConfig> = {
+  kind: 'feishu',
+  title: { zh: '测试群聊', en: 'Test Chat' },
+  description: { zh: '', en: '' },
+  health: ['feishu'],
+  schema: z.object({
+    chats: z.array(z.object({ chatId: z.string(), listen: z.enum(['mentions', 'all']) })).default([]),
+    directMessages: z.boolean().default(true),
+    otherChats: z.enum(['off', 'mentions']).default('off'),
+  }),
+  fields: [],
+  scope: ({ meta }, config) => {
+    if (meta.direct) {
+      return config.directMessages
+        ? { listened: true, observed: false, row: 'direct' }
+        : { listened: false, reason: 'direct_messages_not_allowed' }
+    }
+    const chat = config.chats.find(item => item.chatId === meta.chatId)
+    if (chat) return { listened: true, observed: chat.listen === 'all', row: chat.chatId }
+    if (config.otherChats === 'mentions') return { listened: true, observed: false, row: 'other' }
+    return { listened: false, reason: 'chat_not_allowed' }
+  },
+  policy: {
+    schema: z.object({
+      allowed: z.array(z.object({ id: z.string().regex(/^ou_/), name: z.string().optional() }).strict()).default([]),
+      bots: z.array(z.object({ id: z.string().min(1), name: z.string().optional() }).strict()).optional(),
+      syncChat: z.string().default(''),
+    }).strict(),
+    fields: [],
+    explicit: { zh: '提及', en: 'Mention' },
+  },
+}
 
 const MEMBER = 'ou_alice'
 const CHAT = 'oc_team'
@@ -70,7 +108,8 @@ describe('gate', () => {
     expect(allowedSender(base, { source: 'board', id: 'ALICE' })).toEqual({ id: 'Alice' })
     expect(allowedSender(base, { source: 'feishu', id: 'Alice' })).toBeUndefined()
     expect(anyoneAllowed(base)).toBe(true)
-    expect(anyoneAllowed(SettingsSchema.parse({}))).toBe(false)
+    expect(anyoneAllowed(SettingsSchema.parse({}))).toBe(true)
+    expect(anyoneAllowed(SettingsSchema.parse({ policy: { sources: {} } }))).toBe(false)
   })
   it('assesses follow-ups on Threads with Tickets, explicit from an allowed sender and inferred from anyone else', () => {
     const quiet = { meta: { chatId: CHAT, direct: false, mentioned: false } }
@@ -229,9 +268,9 @@ describe('revalidate and version', () => {
     expect(setup({ ...base, policy: { ...base.policy, rules: base.policy.rules.map(rule => ({ ...rule, enabled: rule.id !== 'copy' })) } }).policy.revalidate(inferred)).toBe(false)
     expect(setup(nobody).policy.revalidate({ ...mandate, basis: { via: 'followup' } })).toBe(true)
   })
-  it('changes the Policy version for rules, accept mode and the Sources\' parts, not for pause, concurrency, models or Source configuration', () => {
+  it('changes the Policy version for rules, accept mode and the Sources\' parts, not for pause, executor commands, models or Source configuration', () => {
     const version = setup().version
-    expect(setup({ ...base, paused: true, executor: { ...base.executor, maxWorkers: 9 }, eval: { ...base.eval, timeoutSeconds: 300 }, sources: { ...base.sources, board: { enabled: true, config: { observeComments: true } } } }).version).toBe(version)
+    expect(setup({ ...base, paused: true, executor: { ...base.executor, prepare: 'git status' }, eval: { ...base.eval, timeoutSeconds: 300 }, sources: { ...base.sources, board: { enabled: true, config: { observeComments: true } } } }).version).toBe(version)
     expect(setup({ ...base, sources: { feishu: feishuSource({ chats: [], directMessages: false }) } }).version).toBe(version)
     expect(setup({ ...base, eval: { ...base.eval, mode: 'off' } }).version).not.toBe(version)
     expect(setup({ ...base, policy: { ...base.policy, sources: { ...base.policy.sources, board: { allowed: [], admission: {} } } } }).version).not.toBe(version)

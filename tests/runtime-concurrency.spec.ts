@@ -1,20 +1,15 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
-import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
-import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+import { inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
 import { SettingsSchema } from '../src/policy.ts'
-import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
-import { CHAT, MEMBER, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
 afterEach(async () => { await h.stop() })
-const lark = { users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false }
-const linkLookedUp = (messageId: string) =>
-  vi.mocked(Commands.prototype.lark).mock.calls.some(([args]) => args.includes('+messages-mget') && args.includes(messageId))
 /** Hold the first resolution of a Session until `gate` resolves; `held()` says whether it began. */
 function holdSession(sessionId: string, gate: Promise<void>) {
   let held = false
@@ -30,13 +25,18 @@ const idle = (sessionId: string) => {
 
 it('evaluates a message that arrives on a thread while an earlier candidate\'s card waits for its link, in the thread\'s next Eval', async () => {
   const gate = deferred()
-  // The first candidate's source link lookup is slow; Feishu allows it up to linkTimeoutMs.
-  vi.mocked(Commands.prototype.lark).mockImplementation(async args => { if (args.includes('+messages-mget') && args.includes('om_1')) await gate.promise; return lark })
-  await h.runtime.settings.pause(true, 'panel')
+  let held = false
+  const assessorHost = (h.runtime.assessor as unknown as { host: { candidateCard: (candidate: { triggers: { id: string }[] }) => Promise<Record<string, unknown>> } }).host
+  const origCard = assessorHost.candidateCard.bind(assessorHost)
   const a1 = feishu('1', '@bot 修 A'), b1 = feishu('2', '@bot 修 B'), b2 = feishu('3', '@bot B 还有这个', { root_id: 'om_2' })
+  assessorHost.candidateCard = async candidate => {
+    if (candidate.triggers.some(item => item.id === a1.id)) { held = true; await gate.promise }
+    return origCard(candidate)
+  }
+  await h.setPaused(true)
   h.runtime.receive(a1); h.runtime.receive(b1)
-  await h.runtime.settings.pause(false, 'panel')
-  await waitUntil(() => linkLookedUp('om_1'))
+  await h.setPaused(false)
+  await waitUntil(() => held)
   h.runtime.receive(b2)
   gate.resolve(); await h.runtime.idle()
   const threadB = `feishu:${CHAT}:om_2`
@@ -44,20 +44,20 @@ it('evaluates a message that arrives on a thread while an earlier candidate\'s c
   await h.route({ kind: 'ignore', trigger_id: b1.id, reason: 'duplicate' })
   await h.runtime.idle()
   expect(h.runtime.store.threads.get(threadB)).toMatchObject({ evaluating: { triggerIds: [b2.id] }, pending: [] })
-  // A slow link lookup holds only its own candidate's card.
+  // A slow card assembly holds only its own candidate's card.
   expect(h.candidates()).toEqual([b1.id, a1.id, b2.id])
 })
 
 it('delivers nothing to a ticket a person stopped while an earlier ticket\'s delivery waited', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
-  await h.runtime.settings.pause(true, 'panel')
+  await h.setPaused(true)
   h.runtime.receive(feishu('2', '一的补充', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' }))
   h.runtime.receive(feishu('6', '二的补充', { mentions: [], root_id: 'om_5', sender_id: 'ou_guest' }))
   // Tickets are processed newest-first, so holding ticket two pauses the pass before ticket one is delivered.
   const gate = deferred()
   const held = holdSession(two.sessionId, gate.promise)
-  const resumed = h.runtime.settings.pause(false, 'panel')
+  const resumed = h.setPaused(false)
   await waitUntil(held)
   await h.runtime.engine.stopTicket(one.ticket.id)
   const before = h.deliveries.mock.calls.length
@@ -68,11 +68,11 @@ it('delivers nothing to a ticket a person stopped while an earlier ticket\'s del
 
 it('drops a delivery whose ticket a person stopped while it waited for the worker Session', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
-  await h.runtime.settings.pause(true, 'panel')
+  await h.setPaused(true)
   h.runtime.receive(feishu('2', '一的补充', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' }))
   const gate = deferred()
   const held = holdSession(one.sessionId, gate.promise)
-  const resumed = h.runtime.settings.pause(false, 'panel')
+  const resumed = h.setPaused(false)
   await waitUntil(held)
   await h.runtime.engine.stopTicket(one.ticket.id)
   const before = h.deliveries.mock.calls.length
@@ -94,7 +94,7 @@ it('runs prepare commands in the background, side by side, while accepts, intake
   await h.runtime.idle()
   for (const [index, trigger] of first.entries()) {
     const accepted = await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', worktree_name: `fix-${index}`, acknowledgement: '收到。' })
-    expect(accepted).toMatchObject({ decision: 'accept', ticket: { state: 'working/queued' } })
+    expect(accepted).toMatchObject({ decision: 'accept', ticket: { state: 'working' } })
   }
   await waitUntil(() => prepares() === 2)
   // A Source loop's next message is stored at once, and a pass relays it while both prepare commands still run.
@@ -116,38 +116,29 @@ it('keeps a launch that a pause cut short queued, and finishes it once processin
   h.runtime.receive(trigger); await h.runtime.idle()
   await h.route({ kind: 'accept', trigger_id: trigger.id, title: 'fix', worktree_name: 'fix-one', acknowledgement: '收到。' })
   await waitUntil(() => h.subprocess.spawn.mock.calls.some(([spec]) => isPrepareShell(spec)))
-  await h.runtime.settings.pause(true, 'panel')
+  await h.setPaused(true)
   prepare.resolve(); await h.runtime.idle()
   const [ticket] = h.runtime.store.tickets.list()
   expect(ticket!.assignments).toEqual([expect.objectContaining({ state: 'pending' })])
   expect(h.runtime.effects.pending('launch')).toBe(true)
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
-  try { await h.runtime.settings.pause(false, 'panel'); await h.runtime.idle() } finally { vi.useRealTimers() }
+  try { await h.setPaused(false); await h.runtime.idle() } finally { vi.useRealTimers() }
   expect(h.runtime.store.tickets.get(ticket!.id)!.assignments).toEqual([expect.objectContaining({ state: 'running' })])
 })
 
 const botMessage = () => feishu('2', 'CI 失败', { mentions: [], root_id: 'om_1', sender_id: 'cli_ci', sender_type: 'bot' })
-it('wakes an idle worker for a bot\'s Input only when a worker slot is free, and creates a worker Session someone deleted again', async () => {
-  const settings = h.runtime.store.settings()
-  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
+it('wakes an idle worker immediately for a bot\'s Input in parallel with other running workers, and recreates a deleted worker Session', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   h.agents.get(one.sessionId)!.status = 'idle'
   const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
   expect(h.agents.get(two.sessionId)!.status).toBe('running')
-  h.runtime.receive(botMessage()); await h.runtime.idle()
-  // Ticket two's worker takes the only slot, so ticket one's Input waits.
-  expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
-  h.agents.get(two.sessionId)!.status = 'idle'
   h.agents.delete(one.sessionId)
-  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
-  try { await h.runtime.pump(); await h.runtime.idle() } finally { vi.useRealTimers() }
+  h.runtime.receive(botMessage()); await h.runtime.idle()
   expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
   expect(h.agents.get(one.sessionId)!.status).toBe('running')
 })
 
-it('wakes an idle worker for a person\'s message at once, in the slot kept beyond the limit', async () => {
-  const settings = h.runtime.store.settings()
-  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
+it('wakes an idle worker for a person\'s message at once while other workers run in parallel', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   h.agents.get(one.sessionId)!.status = 'idle'
   const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
@@ -157,25 +148,27 @@ it('wakes an idle worker for a person\'s message at once, in the slot kept beyon
   expect(h.agents.get(one.sessionId)!.status).toBe('running')
 })
 
-it('counts a launch under way against maxWorkers, so a bot\'s Input for an idle worker waits for the slot', async () => {
+it('delivers a bot\'s Input to an idle worker immediately even while another ticket\'s prepare command is still running', async () => {
   const settings = h.runtime.store.settings()
-  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1, prepare: 'make worktree' } })
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, prepare: 'make worktree' } })
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   h.agents.get(one.sessionId)!.status = 'idle'
-  // Ticket two's launch holds the only slot while its prepare command runs, before its worker's Session does.
   const prepare = deferred()
   h.hooks.prepare = prepare.promise
-  h.runtime.receive(feishu('5', '@bot 修二')); await h.runtime.idle()
-  await h.route({ kind: 'accept', trigger_id: feishu('5', '').id, title: 'two', worktree_name: 'fix-two', acknowledgement: '收到。' })
-  await waitUntil(() => h.subprocess.spawn.mock.calls.filter(([spec]) => isPrepareShell(spec)).length === 2)
-  h.runtime.receive(botMessage()); await h.runtime.pump()
-  expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
-  expect(h.agents.get(one.sessionId)!.status).toBe('idle')
-  prepare.resolve(); await h.runtime.idle()
+  try {
+    h.runtime.receive(feishu('5', '@bot 修二')); await h.runtime.idle()
+    await h.route({ kind: 'accept', trigger_id: feishu('5', '').id, title: 'two', worktree_name: 'fix-two', acknowledgement: '收到。' })
+    await waitUntil(() => h.subprocess.spawn.mock.calls.filter(([spec]) => isPrepareShell(spec)).length === 2)
+    h.runtime.receive(botMessage())
+    await h.runtime.pump()
+    await waitUntil(() => h.runtime.store.tickets.get(one.ticket.id)!.undelivered.length === 0)
+    expect(h.agents.get(one.sessionId)!.status).toBe('running')
+  } finally {
+    prepare.resolve()
+  }
+  await h.runtime.idle()
   const two = h.runtime.store.tickets.list().find(ticket => ticket.id !== one.ticket.id)!
   expect(h.agents.get(`worker-${two.id}`)!.status).toBe('running')
-  // The slot is ticket two's now, so ticket one's Input still waits.
-  expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toHaveLength(1)
 })
 
 it('records on the ticket that its worker Session could not be created again', async () => {
@@ -233,13 +226,13 @@ describe('a worker that goes on after a passing failure', () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const agent = h.agents.get(one.sessionId)!
     agent.status = 'idle'
-    await h.runtime.settings.pause(true, 'panel')
+    await h.setPaused(true)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: busy() } as never)
       await vi.advanceTimersByTimeAsync(20_000)
       expect(told(one.sessionId)).toEqual([])
-      await h.runtime.settings.pause(false, 'panel')
+      await h.setPaused(false)
       await vi.advanceTimersByTimeAsync(5000)
     } finally { vi.useRealTimers() }
     expect(told(one.sessionId)).toHaveLength(1)
@@ -263,17 +256,14 @@ describe('a worker whose work runs in the background', () => {
       () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }]
   }
   const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60_000)
-  it('stays busy while its shell job runs, holding its slot, and reports waiting once the job ended and its turn ends', async () => {
-    const settings = h.runtime.store.settings()
-    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
+  it('stays busy while its shell job runs, while allowing a second ticket to launch and run in parallel without queueing', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     const job = h.jobs.run(one.sessionId)
     idle(one.sessionId); await h.runtime.idle()
-    // No waiting report and nothing relayed while the job runs; the next ticket waits for the slot the job holds.
     expect(latestAssignment(ticket())?.report).toBeUndefined()
     const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
-    expect(latestAssignment(h.runtime.store.tickets.get(two.ticket.id)!)).toMatchObject({ state: 'pending' })
+    expect(latestAssignment(h.runtime.store.tickets.get(two.ticket.id)!)).toMatchObject({ state: 'running' })
     // The job ends, which wakes the worker with its result; its turn ends, and it reports waiting.
     h.jobs.end(job)
     expect(h.agents.get(one.sessionId)!.status).toBe('running')
@@ -331,7 +321,7 @@ describe('a worker whose work runs in the background', () => {
     before?.(one.ticket.id)
     const job = h.jobs.run(one.sessionId, 'pnpm dev'), child = h.subagents.spawn(one.sessionId)
     await h.runTool(one.sessionId, 'orchestrator_report', report); await h.runtime.idle()
-    const relayed = h.relays(h.runtime.masterId).length
+    const relayed = h.relays(h.routerId).length
     idle(one.sessionId); await h.runtime.idle()
     // The subagent stops, and the turn its end woke is cancelled; the job's end is collected.
     await vi.waitFor(() => expect(h.subagents.live(child)).toBe(false))
@@ -347,7 +337,7 @@ describe('a worker whose work runs in the background', () => {
       content: [expect.objectContaining({ text: `Your background job ${job} (pnpm dev) ended: completed.` })] })))
     await h.runtime.idle()
     expect(h.runtime.executor.activeCount()).toBe(0)
-    expect(h.relays(h.runtime.masterId)).toHaveLength(relayed)
+    expect(h.relays(h.routerId)).toHaveLength(relayed)
     expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toMatchObject({ state: report.state })
     return one
   }
@@ -494,7 +484,7 @@ describe('a worker whose work runs in the background', () => {
       text: `Your background jobs ran 30 minutes after your turn ended and were killed: ${job} (pnpm test).` })] }))
     // Stopping its subagent would wake it with the end, in the Assignment it was just reported waiting in.
     expect(h.subagents.live(child)).toBe(true)
-    expect(h.relays(h.runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', state: 'waiting' })
+    expect(h.relays(h.routerId).at(-1)).toMatchObject({ kind: 'worker_report', state: 'waiting' })
   })
   it('says a worker\'s subagents still run when only they ran 30 minutes after the turn ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -547,7 +537,7 @@ describe('a worker whose work runs in the background', () => {
     await new Promise(resolve => setTimeout(resolve, 20))
     const late = expect.objectContaining({ sessionId: one.sessionId, text: expect.stringContaining('One more thing') })
     expect(h.deliveries).not.toHaveBeenCalledWith(late)
-    const reports = () => h.relays(h.runtime.masterId).filter(item => item.kind === 'worker_report').length
+    const reports = () => h.relays(h.routerId).filter(item => item.kind === 'worker_report').length
     const reported = reports()
     gate.resolve()
     await vi.waitFor(() => expect(h.deliveries).toHaveBeenCalledWith(late))
@@ -605,26 +595,28 @@ describe('a worker whose work runs in the background', () => {
     expect(h.runtime.store.tickets.get(one.ticket.id)!.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
   })
   it('stops a ticket whose worker Session was never created without a health error, and goes on past a failing kill', async () => {
-    const settings = h.runtime.store.settings()
-    h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
-    await h.acceptedTicket(feishu('1', '@bot 修一'))
-    const queued = await h.acceptedTicket(feishu('5', '@bot 修二'))
-    expect(h.agents.has(queued.sessionId)).toBe(false)
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await h.setPaused(true)
+    h.runtime.receive(feishu('5', '@bot 修二')); await h.runtime.idle()
+    const accepted = await h.route({ kind: 'accept', trigger_id: feishu('5', '').id, title: 'two', worktree_name: 'fix-two', acknowledgement: '收到。' })
+    const pendingId = (accepted.ticket as { ticket_id: string }).ticket_id
+    const pendingSessionId = `worker-${pendingId}`
+    expect(h.agents.has(pendingSessionId)).toBe(false)
     // DSH cannot list the children of a Session that does not exist.
     const list = h.subagents.service.listChildren.getMockImplementation()!
     h.subagents.service.listChildren.mockImplementation(async (id: string) => {
-      if (id === queued.sessionId) throw new Error('SESSION_QUERY_SESSION_NOT_FOUND')
+      if (id === pendingSessionId) throw new Error('SESSION_QUERY_SESSION_NOT_FOUND')
       return list(id)
     })
-    h.runtime.engine.stopTicket(queued.ticket.id); await h.runtime.idle()
+    h.runtime.engine.stopTicket(pendingId); await h.runtime.idle()
+    await h.setPaused(false)
     await new Promise(resolve => setTimeout(resolve, 10))
     expect(h.runtime.health.worker?.state).not.toBe('error')
     // A kill that throws leaves the other jobs to be killed.
-    const one = h.runtime.store.tickets.list().find(ticket => ticket.id !== queued.ticket.id)!
-    const sessionId = `worker-${one.id}`
+    const sessionId = one.sessionId
     const [first, second] = [h.jobs.run(sessionId), h.jobs.run(sessionId)]
     h.jobs.service.kill.mockImplementationOnce(() => { throw new Error('No such process') })
-    h.runtime.engine.stopTicket(one.id)
+    h.runtime.engine.stopTicket(one.ticket.id)
     await vi.waitFor(() => expect(h.jobs.service.kill).toHaveBeenCalledWith(second, sessionId, expect.any(String)))
     expect(h.jobs.service.kill).toHaveBeenCalledWith(first, sessionId, expect.any(String))
   })
@@ -767,20 +759,17 @@ describe('what a worker read', () => {
 it('reports nothing for a worker whose turn ends while it waits out the backoff of a passing failure', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   const agent = h.agents.get(one.sessionId)!
-  const relayed = h.relays(h.runtime.masterId).length
+  const relayed = h.relays(h.routerId).length
   h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: Object.assign(new Error('Service Unavailable'), { status: 503 }) } as never)
   agent.status = 'idle'
   h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
   await h.runtime.idle()
   await new Promise(resolve => setTimeout(resolve, 20))
   expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toBeUndefined()
-  expect(h.relays(h.runtime.masterId)).toHaveLength(relayed)
+  expect(h.relays(h.routerId)).toHaveLength(relayed)
 })
-it('wakes an idle worker for a status request in the slot kept for a person, while every other slot is taken', async () => {
-  const settings = h.runtime.store.settings()
-  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
+it('wakes an idle worker immediately for a status request while other workers are running', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
-  // Its worker ended its turn without a report, so it waits.
   h.agents.get(one.sessionId)!.status = 'idle'
   h.ctx.emit('agent/status', { agent: h.agents.get(one.sessionId), status: 'idle' } as never)
   await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe('waiting'))
@@ -824,20 +813,20 @@ it('resumes an ended ticket a person wrote to during a pause once it lifts, unde
   }
   const first = await ended('1'), second = await ended('3')
   const followUp = async (id: string, root: string) => {
-    await h.runtime.settings.pause(true, 'panel')
+    h.setPaused(true)
     h.runtime.receive(feishu(id, '再改一下', { mentions: [], root_id: root })); await h.runtime.idle()
   }
   // While processing is paused, the message waits on the ended ticket; the first pass after the pause resumes it.
   await followUp('2', 'om_1')
   expect(h.runtime.store.tickets.get(first)).toMatchObject({ ended: expect.anything(), undelivered: [expect.any(String)] })
-  await h.runtime.settings.pause(false, 'panel'); await pass()
+  h.setPaused(false); await pass()
   expect(h.runtime.store.tickets.get(first)).toMatchObject({ assignments: [expect.anything(), expect.objectContaining({ state: 'running' })] })
   expect(h.runtime.store.tickets.get(first)).not.toHaveProperty('ended')
   // A Mandate the Policy no longer holds when the pause lifts does not resume: its sender left the list meanwhile.
   await followUp('4', 'om_3')
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: { ...settings.policy.sources, feishu: { ...settings.policy.sources.feishu!, allowed: [] } } } })
-  await h.runtime.settings.pause(false, 'panel'); await pass()
+  h.setPaused(false); await pass()
   expect(h.runtime.store.tickets.get(second)).toMatchObject({ ended: expect.anything(), undelivered: [] })
 })
 
@@ -852,36 +841,6 @@ it('ends a worker\'s turn only when the stop that ended its Assignment commits',
 })
 
 describe('the Executor\'s parts', () => {
-  it('holds one worker slot per ticket that runs or starts, and lets launches take the slots no worker or wake holds', () => {
-    const running = ['t1']
-    const slots = new WorkerSlots(() => running, () => 3)
-    slots.reserve('t2', 'launch')
-    slots.reserve('t3', 'wake')
-    expect(slots.used()).toBe(3)
-    // launches() excludes 'launch' reservations because the launch queue tracks active launches separately.
-    expect(slots.launches()).toBe(1)
-    expect(() => slots.reserve('t4', 'wake')).toThrow(Later)
-    expect(() => slots.reserve('t3', 'wake')).not.toThrow()
-    slots.free('t3')
-    expect(slots.used()).toBe(2)
-    slots.reserve('t4', 'launch')
-    expect(slots.used()).toBe(3)
-  })
-  it('wakes a worker for a person\'s message in the one slot beyond the limit, and ahead of launches once a slot frees up', () => {
-    const running = ['t1', 't2', 't3']
-    const slots = new WorkerSlots(() => running, () => 3)
-    expect(() => slots.reserve('t4', 'launch')).toThrow(Later)
-    expect(() => slots.reserve('t4', 'wake')).toThrow(Later)
-    slots.reserve('t5', 'person')
-    expect(slots.used()).toBe(4)
-    expect(slots.launches()).toBeLessThanOrEqual(0)
-    // No second person's wake fits beyond the limit; once a worker ends, it does, while a launch still waits.
-    expect(() => slots.reserve('t6', 'person')).toThrow(Later)
-    running.splice(0, 1)
-    expect(() => slots.reserve('t7', 'launch')).toThrow(Later)
-    slots.reserve('t6', 'person')
-    expect(slots.used()).toBe(4)
-  })
   it('words an assignment, and the limits an inferred mandate sets, from the ticket alone', () => {
     const settings = SettingsSchema.parse({ policy: { rules: [{ id: 'copy', name: 'Copy fixes', enabled: true,
       instruction: 'Fix typos only.' }] } })

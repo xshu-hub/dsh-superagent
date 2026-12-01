@@ -1,9 +1,8 @@
-/** DOM rendering and interaction helpers for panel tests. */
+/** DOM rendering and interaction helpers for read-only Kanban panel tests. */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { expect, vi } from 'vitest'
 import { App } from '../../src/client/app.tsx'
-import { usePageForm } from '../../src/client/deployment.tsx'
 import { zh } from '../../src/client/locales.ts'
 import type { T } from '../../src/client/text.ts'
 import { server, usePanelServer } from './panel-server.ts'
@@ -15,9 +14,11 @@ export const translator = (dictionary: Record<string, string>): T => ((key: stri
   const template = dictionary[key] ?? key
   return params ? template.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match) : template
 }) as T
+
 function Panel({ t }: { t: T }) {
-  return <App t={t} openSession={async id => { server.opened.push(id) }} deploymentForm={usePageForm(server.form)} />
+  return <App t={t} openSession={async id => { server.opened.push(id) }} />
 }
+
 let root: Root | undefined
 let container: HTMLElement | undefined
 function unmount() {
@@ -50,7 +51,6 @@ export function find(name: string, selector = CONTROLS): HTMLElement {
   if (!match) throw new Error(`No ${selector} named ${name}`)
   return match
 }
-export const tab = (name: string) => find(name, '[role="tab"]')
 export async function click(target: string | HTMLElement) {
   const element = typeof target === 'string' ? find(target) : target
   await act(async () => { element.click() })

@@ -1,44 +1,64 @@
-/** DSH internal conversation Source kind, channel adapter, and Cordis plugin entry. */
+/** Built-in DSH Router conversation source kind, session resolution helpers, and pre-step intake hook. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
-import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
+import { freezeMessage, type MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-workspace'
 import { z } from 'zod'
-import { key, type ChannelRef, type OutboundMessage, type Trigger } from '../core/index.ts'
+import { key, threadKey, type Candidate, type ChannelRef, type OutboundMessage, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { ticketOfSession } from '../executor/dsh.ts'
 import { AllowedSchema } from '../policy.ts'
-import { health, sourceContext, type SourceContext } from './host.ts'
+import type { Store } from '../app/store.ts'
+import { health, type SourceContext, type ThreadDescription } from './host.ts'
 import type { SourceKind } from './kind.ts'
 
 export const SOURCE = 'dsh'
-export const CHAT_PRESET = 'dsh-superagent-chat'
-export const CHANNEL_SOURCE_KIND = 'dsh-superagent-channel'
-export const CHANNEL_INBOX_PREFIX = 'dsh-channel:'
+export const ROUTER_PRESET = 'dsh-superagent-router'
 
-const CHANNEL_MODEL = { provider: 'dsh-superagent', model: 'channel' } as const
 const DshConfigSchema = z.object({}).strict()
 export type DshConfig = z.infer<typeof DshConfigSchema>
 
 export const dshTriggerId = (messageId: string): string => key(SOURCE, messageId)
 export const dshThreadId = (sessionId: string): string => sessionId
 export const dshThreadKey = (sessionId: string): string => `${SOURCE}:${sessionId}`
-export const dshChannelInboxId = (outboundId: string): MessageId => `${CHANNEL_INBOX_PREFIX}${outboundId}` as MessageId
-export const dshAssistantMessageId = (outboundId: string): MessageId => `sa-out-${key(outboundId)}` as MessageId
 export const dshChannel = (sessionId: string): ChannelRef => ({
   source: SOURCE,
   thread: dshThreadKey(sessionId),
   address: { sessionId },
 })
 
-/** Extracts the Outbox message ID from a channel follow-up inbox message, or undefined for ordinary messages. */
-export function outboundIdOf(message: Pick<UserMessage, 'id'>): string | undefined {
-  return message.id.startsWith(CHANNEL_INBOX_PREFIX) ? message.id.slice(CHANNEL_INBOX_PREFIX.length) : undefined
+/** Extracts the DSH Router session ID from a channel reference when it targets a DSH conversation. */
+export function routerSessionOfChannel(channel: ChannelRef | undefined): string | undefined {
+  const id = channel?.source === SOURCE ? channel.address.sessionId : undefined
+  return typeof id === 'string' && id ? id : undefined
 }
 
-/** Builds a DSH Source Trigger from one user message in a Superagent Chat Session. */
+/** Extracts the DSH Router session ID from a `dsh:<sessionId>` thread key. */
+export function routerSessionOfThread(thread: string | undefined): string | undefined {
+  return thread?.startsWith(`${SOURCE}:`) ? thread.slice(SOURCE.length + 1) || undefined : undefined
+}
+
+/** Resolves the originating DSH Router session ID for a stored trigger. */
+export function routerSessionOfTrigger(store: Pick<Store, 'triggers'>, triggerId: string | undefined): string | undefined {
+  if (!triggerId) return undefined
+  const trigger = store.triggers.get(triggerId)
+  if (!trigger) return undefined
+  const metaSession = typeof trigger.meta.sessionId === 'string' && trigger.meta.sessionId ? trigger.meta.sessionId : undefined
+  return metaSession ?? routerSessionOfChannel(trigger.channel) ?? routerSessionOfThread(trigger.threads[0] ? threadKey(trigger.threads[0]) : undefined)
+}
+
+/** Resolves the DSH Router session ID responsible for `ticket` (preferring `preferredTriggerId` when provided). */
+export function routerSessionOfTicket(store: Pick<Store, 'triggers'>, ticket: Ticket | undefined, preferredTriggerId?: string): string | undefined {
+  if (!ticket) return undefined
+  return routerSessionOfTrigger(store, preferredTriggerId)
+    ?? routerSessionOfTrigger(store, ticket.origin.triggerId)
+    ?? routerSessionOfChannel(ticket.channels[0])
+}
+
+/** Builds a DSH Trigger from one human message sent in a Superagent Router Session. */
 export function dshTrigger(input: {
   sessionId: string; messageId: string; actorId?: string; text: string; at: string
   workspaceId?: string; workspacePath?: string
@@ -76,103 +96,58 @@ function actorIdOf(message: UserMessage): string {
 }
 
 interface AgentPresetsLike {
-  presetForSession?(session: Session): string | undefined
+  presetForSession?(session: Session): string | null | undefined
 }
 
-/** Resolves the active agent preset of a live Session via the preset service, its event log, or its header. */
+/** Resolves the active agent preset of a Session via the preset service, projections, event log, or header. */
 export function currentPreset(ctx: Context, session: Session): string | undefined {
-  const presets = ctx.get('agentPresets') as AgentPresetsLike | undefined
   try {
+    const presets = ctx.get('agentPresets') as AgentPresetsLike | undefined
     const selected = presets?.presetForSession?.(session)
     if (selected) return selected
+    const projections = ctx.get('sessionProjections') as { stateOf?: (target: Session, key: string) => unknown } | undefined
+    const projected = projections?.stateOf?.(session, 'agentPreset')
+    if (typeof projected === 'string' && projected) return projected
   } catch { /* fall back to session log and header */ }
-  for (let seq = session.seq - 1; seq >= 0; seq--) {
-    const event = session.eventAt(seq as never) as { type: string; data?: { agentPreset?: string } } | undefined
-    if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') return event.data.agentPreset
+  if (typeof session.seq === 'number' && typeof session.eventAt === 'function') {
+    for (let seq = session.seq - 1; seq >= 0; seq--) {
+      const event = session.eventAt(seq as never) as { type: string; data?: { agentPreset?: string } } | undefined
+      if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') return event.data.agentPreset
+    }
   }
-  return session.header.agentPreset
+  return session.header?.agentPreset
 }
 
-/** Checks whether the live Session log already contains the assistant reply for `outboundId`. */
-export function hasReplyInSession(session: Session, outboundId: string): boolean {
-  const target = dshAssistantMessageId(outboundId)
-  for (let seq = session.seq - 1; seq >= 0; seq--) {
-    const event = session.eventAt(seq as never)
-    if (event?.type === 'assistant/message' && event.data.message.id === target) return true
-  }
-  return false
+/** Whether `session` is a user-facing Superagent Router session (running `ROUTER_PRESET` and not a `worker-*` session). */
+export function isRouterSession(ctx: Context, session: Session): boolean {
+  return ticketOfSession(session.id) === undefined && currentPreset(ctx, session) === ROUTER_PRESET
 }
 
-async function hasReplyInPersistence(ctx: Context, sessionId: SessionId, outboundId: string): Promise<'sent' | 'missing' | 'gone'> {
-  const target = dshAssistantMessageId(outboundId)
+/**
+ * Verifies that the target DSH Router Session still exists and is not archived so Outbox receipts settle accurately.
+ * Because the Router LLM runs directly in `sessionId` and writes assistant replies in-turn, no duplicate synthetic turn is injected.
+ */
+export async function verifyDshChannel(ctx: Context, message: OutboundMessage): Promise<'sent' | 'gone'> {
+  const sessionId = message.channel.address.sessionId as SessionId | undefined
+  if (!sessionId) return 'gone'
+  if (ctx.workspaceRegistry.archivedSessionIds?.includes(sessionId)) return 'gone'
+  if (ctx.sessions?.get(sessionId) || ctx.agents?.get(sessionId)) return 'sent'
   try {
     await using handle = await ctx.sessionPersistence.open(sessionId, 'read')
-    let offset = 0
-    for (;;) {
-      const page = await handle.read(offset, 500)
-      for (const event of page.events) {
-        if (event.type === 'assistant/message' && event.data.message.id === target) return 'sent'
-      }
-      if (page.events.length < 500) return 'missing'
-      offset += page.events.length
-    }
+    await handle.read(0, 1)
+    return 'sent'
   } catch (error) {
-    if (error instanceof SessionPersistenceNotFoundError) return 'gone'
+    if (error instanceof SessionPersistenceNotFoundError || (error instanceof Error && error.name === 'SessionPersistenceNotFoundError')) return 'gone'
     throw error
   }
 }
 
-/**
- * Delivers one Outbox reply idempotently to a DSH Superagent Chat Session via `agent.followup`.
- * Returns `'gone'` when the target Session is archived or deleted, `'sent'` once the reply is committed,
- * and throws on transient delivery failures so the Outbox retries.
- */
-export async function sendDshReply(ctx: Context, message: OutboundMessage): Promise<'sent' | 'gone'> {
-  const sessionId = message.channel.address.sessionId as SessionId | undefined
-  if (!sessionId) return 'gone'
-  if (ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) return 'gone'
-
-  const live = ctx.sessions.get(sessionId)
-  if (live) {
-    if (hasReplyInSession(live, message.id)) return 'sent'
-  } else {
-    const persisted = await hasReplyInPersistence(ctx, sessionId, message.id)
-    if (persisted !== 'missing') return persisted
-  }
-
-  const resolved = await ctx.sessionController.resolveAgent(sessionId)
-  if ('error' in resolved) {
-    if (resolved.error.code === 'session/not-found') return 'gone'
-    throw resolved.error
-  }
-  const { agent } = resolved
-  if (ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) return 'gone'
-  if (hasReplyInSession(agent.session, message.id)) return 'sent'
-
-  if (!agent.model.current()) agent.model.select(CHANNEL_MODEL)
-  const inboxId = dshChannelInboxId(message.id)
-  const queued = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(item => item.id === inboxId)
-  if (!queued) {
-    agent.followup({
-      id: inboxId,
-      role: 'user',
-      content: [{ type: 'text', text: message.text }],
-      // Format-v4 compatibility verified by strict cold-parse test in tests/dsh-source.spec.ts.
-      source: { kind: CHANNEL_SOURCE_KIND } as never,
-    })
-  }
-  await agent.whenIdle()
-  if (hasReplyInSession(agent.session, message.id)) return 'sent'
-  if (ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)) return 'gone'
-  throw new Error(`DSH channel reply ${message.id} was not written to session ${sessionId}`)
-}
-
 export const dshKind: SourceKind<DshConfig> = {
   kind: SOURCE,
-  title: { zh: 'DSH 对话', en: 'DSH Chat' },
+  title: { zh: 'Router 对话', en: 'Router Chat' },
   description: {
-    zh: '接收 DSH 内由“Superagent 对话”预设发起的会话消息，并将确认与结果以助手消息回复到原会话。',
-    en: 'Receives messages from DSH conversations using the Superagent Chat preset and replies with assistant messages in the same conversation.',
+    zh: '在 DSH 对话中选择 Superagent Router 预设直接发起任务与跟进。',
+    en: 'Start tasks and follow-ups directly in DSH conversations using the Superagent Router preset.',
   },
   schema: DshConfigSchema,
   fields: [],
@@ -180,7 +155,7 @@ export const dshKind: SourceKind<DshConfig> = {
   scope: () => ({ listened: true, observed: false, row: 'direct' }),
   channel: {
     send: async () => 'gone',
-    link: () => ({ url: '', label: { zh: 'DSH 对话', en: 'DSH Chat' } }),
+    link: () => ({ url: '', label: { zh: 'Router 对话', en: 'Router Chat' } }),
   },
   find: query => ({
     threads: [...new Set([...query.matchAll(/\bdsh:([^\s"'`,;)\]]+)/g)].map(match => match[0]))],
@@ -193,25 +168,15 @@ export const dshKind: SourceKind<DshConfig> = {
         .refine(users => new Set(users.map(user => user.id.toLowerCase())).size === users.length, 'Duplicate sender IDs')
         .default([{ id: 'local', name: 'Local' }]),
     }).strict(),
-    fields: [
-      {
-        key: 'allowed',
-        type: 'rows',
-        label: { zh: '能发起工作的 DSH 用户', en: 'DSH users who may originate work' },
-        columns: [
-          { key: 'id', type: 'text', label: { zh: '用户 ID', en: 'User ID' } },
-          { key: 'name', type: 'text', label: { zh: '名字', en: 'Name' }, optional: true },
-        ],
-      },
-    ],
+    fields: [],
     explicit: {
-      zh: '名单内的人在 Superagent 对话中发送的消息，总是明确的请求，不需要配置。',
-      en: 'Messages from listed senders in Superagent Chat conversations are always explicit requests; that needs no setting.',
+      zh: '在 Superagent Router 会话中发送的消息始终作为明确请求路由。',
+      en: 'Messages sent in Superagent Router conversations are routed as explicit requests.',
     },
     rows: () => [{
       id: 'direct',
-      label: { zh: 'DSH 对话', en: 'DSH Chat' },
-      note: { zh: '使用 Superagent 对话预设的会话', en: 'Conversations using the Superagent Chat preset' },
+      label: { zh: 'Router 对话', en: 'Router Chat' },
+      note: { zh: '使用 Superagent Router 预设的会话', en: 'Conversations using the Superagent Router preset' },
       cells: { listedUnaddressed: false, unlistedAddressed: true, unlistedUnaddressed: false },
     }],
   },
@@ -220,8 +185,8 @@ export const dshKind: SourceKind<DshConfig> = {
       {
         key: 'DSH_SUPERAGENT_DSH_WORKSPACE',
         description: {
-          zh: '发起工单的 DSH 对话所在工作区路径；工单不是从 DSH 对话来的时为空',
-          en: 'Workspace directory of the DSH conversation that started the ticket; empty when the ticket did not start from a DSH conversation',
+          zh: '发起工单的 Router 对话所在工作区路径；未知时为空',
+          en: 'Workspace directory of the Router conversation that started the ticket; empty when unset',
         },
       },
     ],
@@ -231,116 +196,110 @@ export const dshKind: SourceKind<DshConfig> = {
   },
 }
 
-/** Creates a live DSH SourceKind whose Channel sends replies through `ctx`. */
+/** Creates a live DSH SourceKind whose Channel settles receipts against `ctx`. */
 export function createDshKind(ctx: Context): SourceKind<DshConfig> {
   return {
     ...dshKind,
     channel: {
       ...dshKind.channel!,
-      send: (_host, message) => sendDshReply(ctx, message),
+      send: (_host, message) => verifyDshChannel(ctx, message),
     },
   }
 }
 
-/** Installs DSH Superagent Chat hooks on `ctx`, returning a disposer that tears down listeners and health checks. */
-export function installDshSource(ctx: Context, source: SourceContext): () => void {
-  const restricted = new WeakSet<Agent>()
-  const mount = (agent: Agent) => {
-    if (currentPreset(ctx, agent.session) !== CHAT_PRESET) return
-    if (!restricted.has(agent)) {
-      restricted.add(agent)
-      agent.ctx.tools.restrict({ allow: [] })
-    }
-    // Ensure a model selection exists so agent-loop enters pre-step even when no default LLM model is configured.
-    if (!agent.model.current()) agent.model.select(CHANNEL_MODEL)
-  }
+export interface RouterIntakeDeps {
+  readonly source: SourceContext
+  decorate(agent: Agent): void
+  quietly<T>(run: () => T): T
+  receive(trigger: Trigger): ReceiveResult
+  evaluateDue(): void
+  candidate(triggerId: string): Candidate | undefined
+  candidateDelivered(evalId: string): void
+  cancelAssessment(evalId: string): void
+  candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
+  followupNotice(triggerId: string): { id: string; text: string } | undefined
+  promptedId(requestId: string): MessageId
+  describeThread(key: string, description: ThreadDescription): void
+  requestPass(): void
+}
 
+/**
+ * Installs pre-step hooks on `Superagent Router` sessions so human messages are recorded as Triggers and enriched with
+ * their candidate card or follow-up notice in the same turn, allowing the Router Agent to route immediately in-place.
+ */
+export function installDshRouterIntake(ctx: Context, deps: RouterIntakeDeps): () => void {
   const disposers: (() => void)[] = []
-  disposers.push(ctx.on('agent/created', ({ agent }) => { mount(agent) }))
-  disposers.push(ctx.on('session/event', (session, event) => {
-    const data = event.data as { agentPreset?: string } | undefined
-    if ((event.type as string) === 'agent-preset/selected' && data?.agentPreset === CHAT_PRESET) {
-      const agent = ctx.agents.get(session.id)
-      if (agent) mount(agent)
-    }
-  }))
   disposers.push(ctx.on('agent/pre-step', async (packet, next) => {
-    const { agent, messages, turn, signal } = packet
-    if (currentPreset(ctx, agent.session) !== CHAT_PRESET) return next()
-    mount(agent)
-    // Run downstream gates (e.g. ArchivedSessionGate) first so rejected turns never mutate the log or create Triggers.
+    const { agent, signal } = packet
+    if (!isRouterSession(ctx, agent.session)) return next()
+    deps.decorate(agent)
     const entered = await next()
     if (entered.kind !== 'enter') return entered
     if (signal.aborted) return { kind: 'reject' }
 
     const session = agent.session
-    let step = packet.step
-    const triggers: Trigger[] = []
-    for (const message of messages) {
-      const outboundId = outboundIdOf(message)
-      if (outboundId !== undefined) {
-        if (hasReplyInSession(session, outboundId)) continue
-        const replyText = textOf(message)
-        session.append('step/start', { turn, step })
-        session.append('assistant/message', {
-          turn,
-          step,
-          message: {
-            id: dshAssistantMessageId(outboundId),
-            role: 'assistant',
-            content: [{ type: 'text', text: replyText }],
-            source: { kind: 'model', ...CHANNEL_MODEL },
-          },
-          stream: [{ type: 'text-chunks', time0: Date.now(), index: 0, dt: [0], texts: [replyText] }],
-        }, { surfaceOp: 'append' })
-        session.append('step/end', { turn, step })
-        step++
+    const extra: UserMessage[] = []
+    let touched = false
+    for (const message of entered.messages) {
+      if (message.source.kind !== 'user') continue
+      const text = textOf(message)
+      if (!text) continue
+      const workspace = ctx.workspaceRegistry?.list?.().find(item => item.sessionIds.includes(session.id))
+      const trigger = dshTrigger({
+        sessionId: session.id,
+        messageId: message.id,
+        actorId: actorIdOf(message),
+        text,
+        at: new Date().toISOString(),
+        ...(workspace ? { workspaceId: workspace.id } : {}),
+        ...(session.header?.cwd ? { workspacePath: session.header.cwd } : {}),
+      })
+      deps.quietly(() => {
+        deps.receive(trigger)
+        deps.describeThread(dshThreadKey(session.id), { facts: { session: { value: session.id } } })
+        deps.evaluateDue()
+      })
+      touched = true
+      const candidate = deps.candidate(trigger.id)
+      if (candidate) {
+        const card = JSON.stringify({ kind: 'candidate', ...await deps.candidateCard(candidate) })
+        deps.candidateDelivered(candidate.evalId)
+        deps.cancelAssessment(candidate.evalId)
+        extra.push(freezeMessage({
+          id: deps.promptedId(`candidate:${candidate.evalId}`),
+          role: 'user',
+          content: [{ type: 'text', text: card }],
+          source: { kind: 'dsh-superagent', form: 'notice', summary: `Candidate ${trigger.id.slice(0, 8)}` },
+        }))
         continue
       }
-      if (message.source.kind === 'user') {
-        session.append('user/message', message, { surfaceOp: 'append' })
-        const text = textOf(message)
-        if (text) {
-          const workspace = ctx.workspaceRegistry.list().find(item => item.sessionIds.includes(session.id))
-          triggers.push(dshTrigger({
-            sessionId: session.id,
-            messageId: message.id,
-            actorId: actorIdOf(message),
-            text,
-            at: new Date().toISOString(),
-            ...(workspace ? { workspaceId: workspace.id } : {}),
-            ...(session.header.cwd ? { workspacePath: session.header.cwd } : {}),
-          }))
-        }
+      const followup = deps.followupNotice(trigger.id)
+      if (followup) {
+        extra.push(freezeMessage({
+          id: deps.promptedId(followup.id),
+          role: 'user',
+          content: [{ type: 'text', text: followup.text }],
+          source: { kind: 'dsh-superagent', form: 'notice', summary: `Follow-up ${trigger.id.slice(0, 8)}` },
+        }))
       }
     }
-    await ctx.sessions.flush(session)
-    for (const trigger of triggers) {
-      await source.receive(trigger)
-      source.threads.describe(dshThreadKey(session.id), {
-        facts: { session: { value: session.id } },
-      })
-    }
-    return { ...entered, messages: [] }
+    if (touched) deps.requestPass()
+    return extra.length ? { ...entered, messages: [...entered.messages, ...extra] } : entered
   }, { prepend: true }))
-
-  for (const agent of ctx.agents.list()) mount(agent)
 
   let lastHealth = ''
   const reportHealth = () => {
-    const next = !source.configured()
+    const next = !deps.source.configured()
       ? health('paused', 'setupPending')
-      : !source.config(SOURCE)
-        ? health('paused', 'sourceOff')
-        : { state: 'ready' as const, detail: 'Listening for DSH Superagent Chat sessions' }
+      : { state: 'ready' as const, detail: 'Listening for Superagent Router sessions' }
     const signature = `${next.state}:${next.code ?? next.detail}`
     if (signature === lastHealth) return
     lastHealth = signature
-    source.report(SOURCE, { ...next, at: new Date().toISOString() })
+    deps.source.report(SOURCE, { ...next, at: new Date().toISOString() })
   }
   let active = true
   let timer: ReturnType<typeof setInterval> | undefined
-  void source.ready.then(() => {
+  void deps.source.ready.then(() => {
     if (!active) return
     reportHealth()
     timer = setInterval(reportHealth, 2000)
@@ -352,12 +311,4 @@ export function installDshSource(ctx: Context, source: SourceContext): () => voi
     if (timer) clearInterval(timer)
     for (const dispose of disposers.reverse()) dispose()
   }
-}
-
-export const name = 'dsh-superagent-dsh'
-export const inject = ['orchestrator', 'agents', 'sessions', 'sessionController', 'sessionPersistence', 'workspaceRegistry']
-export function apply(ctx: Context): void {
-  const kind = createDshKind(ctx)
-  ctx.effect(() => ctx.orchestrator.sources.register(kind), 'dsh: source kind')
-  ctx.effect(() => installDshSource(ctx, sourceContext(ctx.orchestrator, kind)), 'dsh: conversation hooks')
 }

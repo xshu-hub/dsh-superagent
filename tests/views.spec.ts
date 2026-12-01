@@ -7,187 +7,151 @@ import { Store } from '../src/app/store.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import type { SourceKind } from '../src/sources/kind.ts'
-import { feishuKind } from '../src/sources/feishu.ts'
-import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
-import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
-import { threadDetail } from '../src/app/views/threads.ts'
-import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
-import { overview } from '../src/app/views/overview.ts'
+import { dshKind } from '../src/sources/dsh.ts'
+import { snapshot, threadSummary, ticketLine, ticketSummary } from '../src/app/views/records.ts'
+import { basisFacts, evalsHealth, ticketDetail, ticketList, ticketSearch } from '../src/app/views/tickets.ts'
 import { markdown, plain } from '../src/app/views/text.ts'
-import { policyHistory } from '../src/app/settings-history.ts'
-import { KV } from '../src/kv.ts'
-import { feishuLink } from '../src/sources/feishu-channel.ts'
-import { feishuChannel, feishuTriggerId } from '../src/sources/feishu-trigger.ts'
 import { followupOwners, type ChannelRef } from '../src/core/index.ts'
 
 const boardKind: SourceKind = {
-  kind: 'board', title: { zh: 'Board', en: 'Board' }, description: { zh: '', en: '' },
-  schema: z.object({}), fields: [], health: ['board'],
+  kind: 'board',
+  title: { zh: 'Board', en: 'Board' },
+  description: { zh: '', en: '' },
+  schema: z.object({}),
+  fields: [],
+  health: ['board'],
+  policy: {
+    schema: z.object({ allowed: z.array(z.object({ id: z.string(), name: z.string().optional() })).default([]) }),
+    fields: [],
+    explicit: { zh: '提及', en: 'Mention' },
+    unnamed: { person: { zh: '成员', en: 'Member' }, bot: { zh: '机器人', en: 'Bot' } },
+  },
 }
-const boardChannel = (id: string): ChannelRef => ({ source: 'board', thread: `board:${id}`, address: { id } })
+
 let directory: string
 let store: Store
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-views-'))
   store = new Store(join(directory, 'orchestrator.sqlite'))
 })
-afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true }) })
-const links = (channel: ChannelRef) => channel.source === 'feishu' ? feishuLink(channel.address, {}) : { url: '', label: { zh: 'Board', en: 'Board' } }
-const drop = (id: string, channel: ChannelRef, ticketId?: string) => {
-  const message = { id, channel, text: id, kind: 'reply' as const, ...ticketId ? { ticketId } : {} }
-  store.receipts.add(message)
-  store.receipts.settle(message, 'channelGone')
-}
+afterEach(() => { store.close(); rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
 
-it('names the Thread of each dropped message: the one of the Trigger its Channel answers, or the Channel\'s own', () => {
-  // A Feishu Channel names its chat; the message it answers belongs to the Thread of the topic's root message.
-  store.triggers.save({ id: feishuTriggerId('om_reply'), source: 'feishu', threads: [{ source: 'feishu', id: 'oc_1:om_root' }],
-    actor: { source: 'feishu', id: 'ou_a' }, human: true, at: new Date().toISOString(), text: 'please', meta: {} })
-  store.threads.save({ key: 'board:42', ref: { source: 'board', id: '42' }, createdAt: '', subscriptions: [], correlated: [], pending: [],
-    meta: {} })
-  drop('a', feishuChannel('oc_1', 'om_reply'))
-  drop('b', boardChannel('42'))
-  // A message whose Trigger and Thread the store no longer has links nowhere.
-  drop('c', feishuChannel('oc_2', 'om_gone'))
-  expect(Object.fromEntries(droppedReplies({ store, links }).map(item => [item.id, item.thread])))
-    .toEqual({ a: 'feishu:oc_1:om_root', b: 'board:42', c: undefined })
-})
+const links = (_channel: ChannelRef) => ({ url: '', label: { zh: 'Board', en: 'Board' } })
 
 function views() {
-  store.saveSettings(SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }] },
-    board: { allowed: [{ id: 'alice' }] } },
-    rules: [{ id: 'copy', name: 'Copy fixes', enabled: true, instruction: 'Fix copy' }] } }))
+  store.saveSettings(SettingsSchema.parse({
+    policy: {
+      sources: {
+        dsh: { allowed: [{ id: 'local', name: 'Local' }] },
+        board: { allowed: [{ id: 'u_alice', name: 'Alice' }], bots: [{ id: 'bot_review', name: '评审机器人' }] },
+      },
+      rules: [{ id: 'copy', name: 'Copy fixes', enabled: true, instruction: 'Fix copy' }],
+    },
+  }))
   const sources = new SourceRegistry(() => store.settings())
-  sources.register(feishuKind); sources.register(boardKind)
+  sources.register(dshKind)
+  sources.register(boardKind)
   return { store, sources, links }
 }
-const at = new Date().toISOString()
-/** A live ticket with no Assignment, as a follow-up's owner needs one. */
-const live = (id: string) => store.tickets.save({ id, title: id, decisionId: 'd', channels: [], undelivered: [], createdAt: at,
-  updatedAt: at,
-  mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'listed' }, actor: { source: 'feishu', id: 'ou_alice' }, scope: '' },
-  origin: { triggerId: 'e0', triggerIds: ['e0'] }, assignments: [], inputs: [] })
-const message = (id: string, actor: { source: string; id: string }, human = true) => ({ id, source: actor.source,
-  threads: [{ source: 'feishu', id: 'oc_1:om_root' }], actor, human, at, text: `message ${id}`, meta: {} })
 
-it('names each sender as the Policy lists it, by its id where the id is readable, and as its kind names one it does not list', () => {
+const at = '2026-09-22T00:00:00.000Z'
+const live = (id: string) => store.tickets.save({
+  id, title: id, decisionId: 'd', channels: [], undelivered: [], createdAt: at, updatedAt: at,
+  mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'listed' }, actor: { source: 'dsh', id: 'local' }, scope: '' },
+  origin: { triggerId: 'e0', triggerIds: ['e0'] }, assignments: [], inputs: [],
+})
+
+it('names each sender as the Policy lists it, or falls back to source unnamed labels and rule names', () => {
   const view = snapshot(views())
-  expect([view.actor({ source: 'feishu', id: 'OU_ALICE' }), view.actor({ source: 'board', id: 'alice' }), view.actor({ source: 'board',
-    id: 'bob' }),
-    view.actor({ source: 'feishu', id: 'ou_bob' }), view.actor({ source: 'feishu', id: 'ou_bot' }, false), view.actor({ source: 'feishu',
-      id: '' })])
-    .toEqual([{ source: 'feishu', id: 'OU_ALICE', name: { zh: 'Alice', en: 'Alice' } }, { source: 'board', id: 'alice',
-      name: { zh: 'alice', en: 'alice' } },
-      { source: 'board', id: 'bob', name: { zh: 'bob', en: 'bob' } }, { source: 'feishu', id: 'ou_bob',
-        name: feishuKind.policy!.unnamed!.person },
-      { source: 'feishu', id: 'ou_bot', name: feishuKind.policy!.unnamed!.bot }, { source: 'feishu', id: '' }])
+  expect([
+    view.actor({ source: 'board', id: 'U_ALICE' }),
+    view.actor({ source: 'dsh', id: 'local' }),
+    view.actor({ source: 'board', id: 'u_bob' }),
+    view.actor({ source: 'board', id: 'bot_unknown' }, false),
+    view.actor({ source: 'board', id: '' }),
+  ]).toEqual([
+    { source: 'board', id: 'U_ALICE', name: { zh: 'Alice', en: 'Alice' } },
+    { source: 'dsh', id: 'local', name: { zh: 'Local', en: 'Local' } },
+    { source: 'board', id: 'u_bob', name: { zh: '成员', en: 'Member' } },
+    { source: 'board', id: 'bot_unknown', name: { zh: '机器人', en: 'Bot' } },
+    { source: 'board', id: '' },
+  ])
+  expect(view.actor({ source: 'board', id: 'bot_review' }, false).name).toEqual({ zh: '评审机器人', en: '评审机器人' })
+  expect(basisFacts({ via: 'bot', sender: '评审机器人', addressed: 'mention', observation: { mode: 'auto' } }, view.rule).facts)
+    .toEqual([{ name: 'sender', value: '评审机器人' }, { name: 'bot' }, { name: 'addressed', value: 'mention' }, { name: 'mode', value: 'auto' }])
   expect(view.rule('copy')).toEqual({ id: 'copy', name: 'Copy fixes' })
   expect(view.rule('gone')).toEqual({ id: 'gone', name: 'gone' })
 })
 
-it('classifies a Thread by what it is doing, and offers a filtered Trigger of a person to Eval again', () => {
+it('projects Ticket stage, routerSessionId, search results, and evalsHealth accurately', () => {
   const host = views()
-  store.threads.save({ key: 'feishu:oc_1:om_root', ref: { source: 'feishu', id: 'oc_1:om_root' }, createdAt: at, subscriptions: [],
-    correlated: [],
-    pending: ['e2'], meta: {} })
-  store.triggers.save(message('e1', { source: 'feishu', id: 'ou_alice' }))
-  store.triggers.save(message('e2', { source: 'feishu', id: 'ou_bob' }))
-  store.triggers.save(message('e3', { source: 'feishu', id: 'ou_bot' }, false))
-  for (const id of ['e1', 'e3']) store.triggers.saveDisposition(id, { filtered: { code: 'not_a_member' }, fanout: [], at })
-  const view = snapshot(host)
-  expect(threadSummary(view, store.threads.get('feishu:oc_1:om_root')!).stage).toBe('queued')
-  const rows = ['e1', 'e2', 'e3'].map(id => triggerView(view, store.triggers.get(id)!))
-  // A queued Trigger waits for Eval already, and an automated one is not offered.
-  expect(rows.map(row => row.actions.requeue)).toEqual([true, false, false])
-  expect(rows[0]!.actor.name).toEqual({ zh: 'Alice', en: 'Alice' })
-})
-
-it('states each Source by the first state that holds', () => {
-  const host = views()
-  const states = (setup: Parameters<typeof sourcesStatus>[2], health: Parameters<typeof sourcesStatus>[1] = {}) =>
-    Object.fromEntries(sourcesStatus(host, health, setup).map(source => [source.id, source.state]))
-  expect(states({})).toEqual({ feishu: 'starting', board: 'starting' })
-  expect(states({}, { feishu: { state: 'ready', detail: '' }, history: { state: 'paused', detail: '' }, board: { state: 'error',
-    detail: 'x' } }))
-    .toEqual({ feishu: 'paused', board: 'error' })
-  const problem = { place: 'deployment', code: 'environmentFailed', values: {}, detail: '' } as never
-  expect(states({ problem }, { feishu: { state: 'ready', detail: '' }, history: { state: 'ready', detail: '' }, board: { state: 'ready',
-    detail: '' } }))
-    .toEqual({ feishu: 'setup', board: 'setup' })
-})
-
-it('follows the Ticket\'s stage: a blocked Ticket a person answered since is working, with no retry, note or turn end', () => {
-  const host = views()
+  store.triggers.save({
+    id: 'e1', source: 'dsh', threads: [{ source: 'dsh', id: 'router-abc' }],
+    actor: { source: 'dsh', id: 'local' }, human: true, at, text: 'Fix login crash', meta: { sessionId: 'router-abc' },
+  })
   const blocked = { state: 'blocked' as const, summary: 'Needs the design file', at: '2026-09-22T00:01:00Z' }
-  const ticket = { id: 't1', title: 'Fix', decisionId: 'd', channels: [], undelivered: [], createdAt: at, updatedAt: at,
-    mandate: { strength: 'explicit' as const, policyVersion: 'v', basis: { via: 'listed' as const }, actor: { source: 'feishu',
-      id: 'ou_alice' }, scope: '' },
-    origin: { triggerId: 'e1', triggerIds: ['e1'] }, assignments: [{ id: 'a1', state: 'running' as const, createdAt: at, startedAt: at,
-      report: blocked }],
-    inputs: [] as { id: string; kind: 'trigger'; triggerId: string; at: string; human?: true }[] }
+  const ticket = {
+    id: 't1', title: 'Fix login crash', decisionId: 'd', channels: [], undelivered: [], createdAt: at, updatedAt: at,
+    mandate: { strength: 'explicit' as const, policyVersion: 'v', basis: { via: 'listed' as const }, actor: { source: 'dsh', id: 'local' }, scope: '' },
+    origin: { triggerId: 'e1', triggerIds: ['e1'] },
+    assignments: [{ id: 'a1', state: 'running' as const, createdAt: at, startedAt: at, report: blocked }],
+    inputs: [] as { id: string; kind: 'trigger'; triggerId: string; at: string; human?: true }[],
+  }
   store.tickets.save(ticket)
-  const row = ticketSummary(store.tickets.get('t1')!)
-  expect(row).toMatchObject({ stage: 'person', action: 'blocked', actions: { retry: true }, note: { text: 'Needs the design file',
-    error: false } })
+  const row = ticketSummary(store.tickets.get('t1')!, { routerSessionId: 'router-abc' })
+  expect(row).toMatchObject({
+    stage: 'person',
+    action: 'blocked',
+    lane: 'blocked',
+    displayStatus: 'blocked',
+    activity: { state: 'blocked', spinning: false },
+    routerSessionId: 'router-abc',
+    note: { text: 'Needs the design file', error: false },
+  })
+  expect(ticketLine(snapshot(host), store.tickets.get('t1')!).routerSessionId).toBe('router-abc')
   expect(ticketDetail(host, 't1')!.assignments[0]).toMatchObject({ turnEndedAt: blocked.at })
+  expect(ticketDetail(host, 't1')!.timeline.map(item => item.kind)).toEqual(['origin', 'assignment', 'report'])
+
+  expect(ticketList(host, 'blocked', 0, 20).items.map(item => item.id)).toEqual(['t1'])
+  expect(ticketList(host, 'person', 0, 20).items.map(item => item.id)).toEqual(['t1'])
+  expect(ticketSearch(host, 'SA-1').tickets.map(item => item.id)).toEqual(['t1'])
+  expect(ticketSearch(host, 'router-abc').tickets.map(item => item.id)).toEqual(['t1'])
+  expect(ticketSearch(host, 'design file').tickets.map(item => item.id)).toEqual(['t1'])
+
   store.tickets.save({ ...ticket, inputs: [{ id: 'i1', kind: 'trigger', triggerId: 'e2', at: '2026-09-22T00:02:00Z', human: true }] })
   const answered = ticketSummary(store.tickets.get('t1')!)
-  expect(answered).toMatchObject({ stage: 'working', actions: { retry: false } })
+  expect(answered).toMatchObject({ stage: 'working', lane: 'in_progress', displayStatus: 'working', activity: { spinning: true } })
   expect(answered).not.toHaveProperty('note')
   expect(ticketDetail(host, 't1')!.assignments[0]).not.toHaveProperty('turnEndedAt')
+
+  expect(evalsHealth(store).state).toBe('ready')
+  store.threads.save({
+    key: 'dsh:router-abc', ref: { source: 'dsh', id: 'router-abc' }, createdAt: at,
+    subscriptions: [], correlated: [], pending: [], meta: {},
+  })
+  store.decisions.save({
+    id: 'du', evalId: 'eu', threadKey: 'dsh:router-abc', triggerIds: ['e1'], policyVersion: 'v',
+    at: new Date().toISOString(), kind: 'unavailable', reason: [{ code: 'timeout' }], strength: 'explicit',
+  })
+  expect(evalsHealth(store).state).toBe('error')
 })
 
-it('does not show a follow-up that reached a ticket as waiting for an Eval, though an older version queued it', () => {
+it('does not show a follow-up that reached a ticket as waiting for an Eval unless explicitly requeued', () => {
   const host = views()
   live('t1')
-  store.triggers.save(message('f1', { source: 'feishu', id: 'ou_alice' }))
+  store.triggers.save({ id: 'f1', source: 'dsh', threads: [{ source: 'dsh', id: 's1' }], actor: { source: 'dsh', id: 'local' }, human: true, at, text: 'f1', meta: {} })
   store.triggers.saveDisposition('f1', { fanout: ['t1'], at })
-  store.triggers.save(message('f2', { source: 'feishu', id: 'ou_bob' }))
-  store.triggers.saveDisposition('f2', { fanout: ['t1'], requeued: true, at })
-  store.threads.save({ key: 'feishu:oc_1:om_root', ref: { source: 'feishu', id: 'oc_1:om_root' }, createdAt: at, subscriptions: ['t1'],
-    correlated: [],
-    pending: ['f1'], meta: {} })
-  const view = snapshot(host)
-  expect(threadSummary(view, store.threads.get('feishu:oc_1:om_root')!)).toMatchObject({ stage: 'subscribed', pending: 0 })
-  expect(triggerView(view, store.triggers.get('f1')!).disposition.queued).toBe(false)
-  // One a person sent to Eval again waits for it.
-  store.threads.save({ ...store.threads.get('feishu:oc_1:om_root')!, pending: ['f1', 'f2'] })
-  expect(threadSummary(snapshot(host), store.threads.get('feishu:oc_1:om_root')!)).toMatchObject({ stage: 'queued', pending: 1 })
-})
+  store.triggers.save({ id: 'f2', source: 'dsh', threads: [{ source: 'dsh', id: 's1' }], actor: { source: 'dsh', id: 'local' }, human: true, at, text: 'f2', meta: {} })
+  store.triggers.saveDisposition('f2', { fanout: ['t1'], requeued: true, handbacks: [{ ticketId: 't1', reason: 'Asks for a new feature', at }], at })
+  store.threads.save({ key: 'dsh:s1', ref: { source: 'dsh', id: 's1' }, createdAt: at, subscriptions: ['t1'], correlated: [], pending: ['f1'], meta: {} })
 
-const load = { running: 0, queued: 0 }
-const problems = (host: ReturnType<typeof views>, health: Parameters<typeof overview>[1] = {}) =>
-  overview(host, health, 'v1', load).problems
+  expect(threadSummary(snapshot(host), store.threads.get('dsh:s1')!)).toMatchObject({ stage: 'subscribed', pending: 0 })
+  store.threads.save({ ...store.threads.get('dsh:s1')!, pending: ['f1', 'f2'] })
+  expect(threadSummary(snapshot(host), store.threads.get('dsh:s1')!)).toMatchObject({ stage: 'queued', pending: 1 })
 
-it('lists an Eval past its deadline, and as dsh-superagent\'s own errors only parts no Source or Policy sync reports', () => {
-  const host = views()
-  const evaluating = { id: 'e1', threadKey: 'board:1', triggerIds: ['t1'], strength: 'explicit' as const, actor: { source: 'board',
-    id: 'alice' },
-    basis: { via: 'addressed' as const, addressed: 'mention' as const }, policyVersion: 'v1', startedAt: '2026-01-01T00:00:00Z',
-    deadline: '2026-01-01T00:02:00Z' }
-  store.threads.save({ key: 'board:1', ref: { source: 'board', id: '1' }, createdAt: at, subscriptions: [], correlated: [], pending: [],
-    evaluating, meta: {} })
-  const error = (detail: string) => ({ state: 'error' as const, detail })
-  const health = { relay: error('relay failing'), reply: error('reply failing'), feishu: error('socket closed'),
-    history: error('read failed'),
-    'sync:feishu': error('sync failed'), evals: error('unavailable'), launch: { state: 'ready' as const, detail: '' } }
-  const found = problems(host, health)
-  expect(found).toContainEqual({ kind: 'eval-overdue', thread: expect.objectContaining({ key: 'board:1', stage: 'evaluating' }) })
-  // Effects are dsh-superagent's own; a Source shows its parts and its Policy sync, and the Evals are listed one by one.
-  expect(found.filter(item => item.kind === 'runtime-error')).toEqual([{ kind: 'runtime-error', name: 'relay', detail: 'relay failing' },
-    { kind: 'runtime-error', name: 'reply', detail: 'reply failing' }])
-  expect(found.filter(item => item.kind === 'source-error').map(item => item.source.health.name)).toEqual(['feishu', 'history'])
-})
-
-it('says no Source runs when every Source is off, and states a Source missing or off', () => {
-  const host = views()
-  expect(problems(host).map(item => item.kind)).not.toContain('no-source')
-  const settings = store.settings()
-  store.saveSettings({ ...settings, sources: { feishu: { enabled: false, config: {} }, board: { enabled: false, config: {} },
-    jira: { enabled: true, config: { site: 'acme' } } } })
-  expect(problems(host).map(item => item.kind)).toContain('no-source')
-  expect(Object.fromEntries(sourcesStatus(host, {}, {}).map(source => [source.id, [source.state, source.installed]])))
-    .toEqual({ feishu: ['off', true], board: ['off', true], jira: ['missing', false] })
+  const records = { tickets: { get: vi.fn() }, threads: { get: vi.fn() }, triggers: store.triggers }
+  expect(followupOwners(store.triggers.get('f2')!, records)).toEqual([])
+  expect([records.tickets.get, records.threads.get].map(read => read.mock.calls.length)).toEqual([0, 0])
 })
 
 it('sends text without HTML, entity-encoded tags included, and with images named', () => {
@@ -195,131 +159,4 @@ it('sends text without HTML, entity-encoded tags included, and with images named
   expect(plain(text)).toBe('Hello there alert(1) [image] [image]')
   expect(markdown(`**Fix** ${text}\n\n- one`)).toBe('**Fix** Hello there alert(1)  [image] [image]\n\n- one')
   expect(plain('[the docs](https://example.com) and `code` &amp; more')).toBe('the docs and code & more')
-})
-
-it('words each settings save by what it changed from the one before, and nothing after a gap in the history', () => {
-  const host = views()
-  const first = store.settings()
-  const allowed = (entries: { id: string; name?: string }[]) => ({ ...first.policy, sources: { ...first.policy.sources,
-    feishu: { ...first.policy.sources.feishu!, allowed: entries } } })
-  const alice = { id: 'ou_alice', name: 'Alice Liu' }, bob = { id: 'ou_bob', name: 'Bob' }
-  store.saveSettings({ ...first, policy: allowed([alice, bob, { id: 'ou_carol' }]), paused: true,
-    sources: { ...first.sources, feishu: { enabled: false, config: {} } },
-    executor: { ...first.executor, directory: '/srv/work', prepare: 'npm ci', blockedCommands: ['rm', 'curl'] } })
-  const second = store.settings()
-  store.saveSettings({ ...second, policy: allowed([alice, { id: 'ou_carol' }]), paused: false, sources: { ...second.sources,
-    feishu: { enabled: true, config: {} } } })
-  const changes = (revision: number) => policyHistory(store, host.sources, 'v').items.find(item => item.revision === revision)!.changes
-  const revision = store.get(KV.settings.revision)!
-  expect(changes(revision - 1)).toEqual([
-    { code: 'sourceRowsAdded', source: 'feishu', part: true, field: 'allowed', items: ['Bob', 'ou_carol'] },
-    { code: 'sourceRowsChanged', source: 'feishu', part: true, field: 'allowed', items: ['Alice Liu'] },
-    { code: 'paused' }, { code: 'executionDirectory', from: '', to: '/srv/work' }, { code: 'prepareCommand' },
-    { code: 'blockedCommands', from: '', to: 'rm curl' }, { code: 'sourceDisabled', source: 'feishu' }])
-  expect(changes(revision)).toEqual([{ code: 'sourceRowsRemoved', source: 'feishu', part: true, field: 'allowed', items: ['Bob'] },
-    { code: 'resumed' }, { code: 'sourceEnabled', source: 'feishu' }])
-  // A save whose predecessor is missing from the history has nothing to compare with.
-  store.delete(KV.settings.version(revision))
-  store.saveSettings({ ...store.settings(), paused: true })
-  expect(changes(revision + 1)).toBeNull()
-})
-
-it('names a listed bot as the Policy lists it, and gives a bot\'s Mandate a basis fact of its own', () => {
-  store.saveSettings(SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [], bots: [{ id: 'cli_review', name: '评审机器人' }] } } } }))
-  const sources = new SourceRegistry(() => store.settings())
-  sources.register(feishuKind)
-  const view = snapshot({ store, sources, links })
-  expect(view.actor({ source: 'feishu', id: 'cli_review' }, false).name).toEqual({ zh: '评审机器人', en: '评审机器人' })
-  expect(basisFacts({ via: 'bot', sender: '评审机器人', addressed: 'mention', observation: { mode: 'auto' } }, view.rule).facts)
-    .toEqual([{ name: 'sender', value: '评审机器人' }, { name: 'bot' }, { name: 'addressed', value: 'mention' }, { name: 'mode', value: 'auto' }])
-})
-
-it('shows a follow-up that reached a ticket as delivered, the tickets that handed a Trigger back with why, and the Threads a ticket follows for context', () => {
-  const host = views()
-  live('t1')
-  store.threads.save({ key: 'feishu:oc_1:om_root', ref: { source: 'feishu', id: 'oc_1:om_root' }, createdAt: at, subscriptions: ['t1'],
-    correlated: [],
-    pending: [], meta: {} })
-  store.triggers.save(message('f1', { source: 'feishu', id: 'ou_alice' }))
-  store.triggers.saveDisposition('f1', { fanout: ['t1'], at })
-  store.triggers.save(message('f2', { source: 'feishu', id: 'ou_alice' }))
-  store.triggers.saveDisposition('f2', { fanout: ['t1'], requeued: true, handbacks: [{ ticketId: 't1', reason: 'Asks for a new feature', at }], at })
-  const view = snapshot(host)
-  expect(triggerView(view, store.triggers.get('f1')!).disposition).toMatchObject({ delivered: true, queued: false, handbacks: [] })
-  // A Trigger handed back goes to Eval as any message on its Thread; the Ticket that handed it back is named by its title once it has one.
-  expect(triggerView(view, store.triggers.get('f2')!).disposition).toMatchObject({ delivered: false,
-    handbacks: [{ ticketId: 't1', title: 't1', reason: 'Asks for a new feature' }] })
-  store.threads.save({ key: 'board:7', ref: { source: 'board', id: '7' }, createdAt: at, subscriptions: ['t1'], context: ['t1'],
-    correlated: [], pending: [], meta: {} })
-  expect(threadDetail(host, 'board:7', undefined, 50)?.context).toEqual(['t1'])
-  store.tickets.save({ id: 't1', title: 'Fix', decisionId: 'd', channels: [], undelivered: [], createdAt: at, updatedAt: at,
-    mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'listed' }, actor: { source: 'feishu', id: 'ou_alice' }, scope: '' },
-    origin: { triggerId: 'e1', triggerIds: ['e1'] }, assignments: [],
-    inputs: [{ id: 'i1', kind: 'trigger', triggerId: 'f1', at }, { id: 'i2', kind: 'trigger', triggerId: 'f2', at }] })
-  const page = ticketDetail(host, 't1')!
-  expect(Object.fromEntries(page.threads.map(thread => [thread.key, !!thread.context]))).toEqual({ 'feishu:oc_1:om_root': false,
-    'board:7': true })
-  expect(page.inputs.map(input => input.kind === 'trigger' && input.trigger?.handback)).toEqual([{ reason: 'Asks for a new feature', at },
-    undefined])
-  expect(triggerView(snapshot(host), store.triggers.get('f2')!).disposition.handbacks[0]?.title).toBe('Fix')
-})
-
-it('names a bot\'s Mandate as a bot once the Policy no longer lists it', () => {
-  const host = views()
-  const mandate = { strength: 'inferred' as const, policyVersion: 'v', basis: { via: 'bot' as const,
-    observation: { mode: 'auto' as const } },
-    actor: { source: 'feishu', id: 'cli_removed' }, scope: '' }
-  store.tickets.save({ id: 't1', title: 'Fix', decisionId: 'd', channels: [], undelivered: [], createdAt: at, updatedAt: at, mandate,
-    origin: { triggerId: 'e1', triggerIds: ['e1'] }, assignments: [], inputs: [] })
-  expect(ticketDetail(host, 't1')!.mandate.actor).toEqual({ source: 'feishu', id: 'cli_removed', name: feishuKind.policy!.unnamed!.bot })
-})
-
-it('offers a person to send a follow-up to Eval while a ticket decides it, or once nothing did', () => {
-  const host = views()
-  live('t1')
-  store.threads.save({ key: 'feishu:oc_1:om_root', ref: { source: 'feishu', id: 'oc_1:om_root' }, createdAt: at, subscriptions: ['t1'],
-    correlated: [],
-    pending: [], meta: {} })
-  store.triggers.save(message('f1', { source: 'feishu', id: 'ou_alice' }))
-  store.triggers.saveDisposition('f1', { fanout: ['t1'], at })
-  const row = () => triggerView(snapshot(host), store.triggers.get('f1')!)
-  expect(row()).toMatchObject({ actions: { requeue: true }, disposition: { delivered: true } })
-  // A ticket that ended after its worker had it leaves it to nobody: a person may still send it to Eval.
-  store.tickets.save({ ...store.tickets.get('t1')!, ended: { at, by: 'executor', reason: 'done', outcome: 'completed' } })
-  expect(row()).toMatchObject({ actions: { requeue: true }, disposition: { delivered: false } })
-  // Not once its worker acknowledged it, which took it up; a stop on it decided only the ticket's work.
-  store.triggers.saveDisposition('f1', { fanout: ['t1'], acked: ['t1'], at })
-  expect(row().actions.requeue).toBe(false)
-  store.decisions.save({ id: 'stop', evalId: 'e', threadKey: 'feishu:oc_1:om_root', triggerIds: ['f1'], policyVersion: 'v', at, kind: 'stop',
-    reason: [{ code: 'humanStop' }], strength: 'explicit', ticketId: 't1' })
-  store.triggers.saveDisposition('f1', { fanout: ['t1'], decisionId: 'stop', at })
-  expect(row().actions.requeue).toBe(true)
-  // So once the stop ended the ticket, which let go of the message, as the Engine records it.
-  store.triggers.saveDisposition('f1', { fanout: [], decisionId: 'stop', at })
-  expect(row().actions.requeue).toBe(true)
-  // Once sent, it waits for the Eval.
-  store.threads.save({ ...store.threads.get('feishu:oc_1:om_root')!, pending: ['f1'] })
-  store.triggers.saveDisposition('f1', { fanout: ['t1'], requeued: true, at })
-  expect(row()).toMatchObject({ actions: { requeue: false }, disposition: { queued: true } })
-})
-
-it('reads each ticket a page\'s follow-ups reached once, and nothing for a message no ticket can decide', () => {
-  const host = views()
-  live('t1')
-  store.threads.save({ key: 'feishu:oc_1:om_root', ref: { source: 'feishu', id: 'oc_1:om_root' }, createdAt: at, subscriptions: ['t1'],
-    correlated: [], pending: [], meta: {} })
-  for (const id of ['f1', 'f2', 'f3']) {
-    store.triggers.save(message(id, { source: 'feishu', id: 'ou_alice' }))
-    store.triggers.saveDisposition(id, { fanout: ['t1'], at })
-  }
-  const view = snapshot(host)
-  const tickets = vi.spyOn(store.tickets, 'get')
-  expect(['f1', 'f2', 'f3'].map(id => triggerView(view, store.triggers.get(id)!).disposition.delivered)).toEqual([true, true, true])
-  expect(tickets).toHaveBeenCalledOnce()
-  tickets.mockRestore()
-  // A message the ticket handed back is decided by no ticket, which needs no read.
-  store.triggers.saveDisposition('f3', { fanout: ['t1'], handbacks: [{ ticketId: 't1', reason: 'Another change', at }], at })
-  const records = { tickets: { get: vi.fn() }, threads: { get: vi.fn() }, triggers: store.triggers }
-  expect(followupOwners(store.triggers.get('f3')!, records)).toEqual([])
-  expect([records.tickets.get, records.threads.get].map(read => read.mock.calls.length)).toEqual([0, 0])
 })

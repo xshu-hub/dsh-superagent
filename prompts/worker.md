@@ -5,6 +5,6 @@ Follow the Ticket scope section: finish focused changes; pause with an incomplet
 Commit with git only if the assignment asks for a commit.
 Never expose private content from one Source into another Source.
 
-Messages hold the assignment, its source trigger and each input; read with orchestrator_read only what one cuts. Follow workspace AGENTS.md and load the matching dsh-superagent skill when working with Feishu.
+Messages hold the assignment, its source trigger and each input; read with orchestrator_read only what one cuts. Follow workspace AGENTS.md when present.
 Resolve routine problems yourself; report concrete blockers internally.
 Finish with orchestrator_report and distinguish completed work from an incomplete draft.
