@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
-import { routerSessionOfTicket } from '../../sources/dsh.ts'
+import { routerSessionOfChannel, routerSessionOfTicket } from '../../sources/dsh.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRef, reportRelay, threadFollowedNotice } from '../notices.ts'
@@ -15,6 +15,7 @@ export interface ExecutorToolsHost {
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   sendReplies(id: string): Promise<void>
+  quietly<T>(run: () => T): T
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
@@ -88,10 +89,13 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
-          const updated = host.engine.report(ticketId, report)
+          const origin = routerSessionOfChannel(host.store.triggers.get(current.origin.triggerId)?.channel ?? current.channels[0])
+          const target = routerSessionOfTicket(host.store, current, report.askedBy ?? report.answers)
+          const record = () => host.engine.report(ticketId, report)
+          // The ready relay includes the ended ticket. A second notice can wake a Router that just published its result.
+          const updated = report.state === 'ready' && target && target === origin ? host.quietly(record) : record()
           const relay = reportRelay(updated, report)
           if (relay) {
-            const target = routerSessionOfTicket(host.store, updated, report.askedBy ?? report.answers)
             host.sessions.relay(target, relay.id, relay.text, report.answers || report.question ? undefined : reportRef(updated))
           }
           const notification = relay ? 'orchestrator' : 'internal_only'

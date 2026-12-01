@@ -302,7 +302,7 @@ export class Sessions {
         execute: (args, execution) => {
           if (binding.role !== 'orchestrator') return execute(schema.parse(args), execution.signal)
           if (this.bindings.get(agent) !== binding || !this.routed(agent)) throw new Error('The originating session is no longer a Superagent Router')
-          return routerToolSession.run(agent.id, () => execute(schema.parse(args), execution.signal))
+          return routerToolSession.run(agent.id, () => execute(schema.parse(args), execution.signal, () => execution.concludeTurn()))
         } }))
     }
   }

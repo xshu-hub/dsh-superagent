@@ -28,7 +28,7 @@ import { testMachine } from './fixtures/deployment.ts'
 
 interface FakeTool {
   name: string
-  execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown>
+  execute: (args: unknown, execution: { signal: AbortSignal; concludeTurn?(): void }) => Promise<unknown>
 }
 
 interface FakeDshAgent {
@@ -982,6 +982,55 @@ describe('DSH Superagent Router Source', () => {
     await h.runtime.idle()
     expect(JSON.stringify(b.router.steered)).toContain('Addressed result')
     expect(JSON.stringify(a.router.steered)).not.toContain('Addressed result')
+  })
+
+  it('publishes one result per assignment when the Router would paraphrase it or retry with different text', async () => {
+    const h = harness = await createHarness()
+    const { router, worker, id } = await acceptIn(h, 'beta')
+    const reply = h.tools.get(router.id)!.get('orchestrator_reply')!
+    const ack = h.runtime.store.receipts.waiting().find(receipt => receipt.kind === 'acknowledgement')!
+    router.status = 'idle'
+    await verifyDshChannel(h.ctx, ack)
+    await h.submitMessage(router, router.inbox.nextTurn.find(message => message.id.endsWith(ack.id))!)
+    await h.ctx.sessions.flush(router.session)
+    h.runtime.store.db.exec("UPDATE effect SET due=0 WHERE kind='reply'")
+    await h.runtime.outbox.sent()
+    expect(h.runtime.outbox.status(ack.id)).toBe('sent')
+    const completed = 'Beta completed.'
+    for (const round of [1, 2]) {
+      if (round === 2) {
+        await h.submitMessage(router, human('resume-beta', 'Update Beta'))
+        await h.runTool(router.id, 'orchestrator_route', { decisions: [{
+          kind: 'attach', ticket_id: id, trigger_id: dshTriggerId('resume-beta'),
+        }] })
+        await h.runtime.idle()
+      }
+      await h.runTool(worker.id, 'orchestrator_report', { state: 'ready', summary: completed })
+      await h.runtime.idle()
+      expect(JSON.stringify(router.injected)).not.toContain('ticket_ended')
+      const concludeTurn = vi.fn()
+      router.status = 'running'
+      for (const text of [completed, 'Beta is done.']) {
+        await reply.execute({ purpose: 'result', ticket_id: id, text }, { signal: new AbortController().signal, concludeTurn })
+      }
+      expect(concludeTurn).toHaveBeenCalledTimes(2)
+      const pending = h.runtime.store.receipts.waiting().filter(receipt => receipt.kind === 'reply')
+      expect(pending).toHaveLength(1)
+      const receipt = pending[0]!
+      expect(receipt.text).toBe(completed)
+      router.status = 'idle'
+      await verifyDshChannel(h.ctx, receipt)
+      const recovery = router.inbox.nextTurn.find(item => item.id.endsWith(receipt.id))!
+      await h.submitMessage(router, recovery)
+      await h.submitMessage(router, recovery)
+      await h.ctx.sessions.flush(router.session)
+      expect(await verifyDshChannel(h.ctx, receipt)).toBe('sent')
+      const visible = router.session.snapshotEvents().filter(event => event.type === 'assistant/message'
+        && event.data.message.content.some(block => block.type === 'text' && block.text === completed))
+      expect(visible).toHaveLength(round)
+      h.runtime.store.db.exec("UPDATE effect SET due=0 WHERE kind='reply'")
+      await h.runtime.outbox.sent()
+    }
   })
 
   it('only confirms a complete reply after the receipt cursor in the originating turn', async () => {

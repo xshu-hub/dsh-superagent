@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { UserError, followupOwners, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
+import { routerSessionOfChannel } from '../../sources/dsh.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
@@ -19,7 +20,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'receipts' | 'settings'>
   readonly sessions: Pick<Sessions, 'modelRetry'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
@@ -206,7 +207,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_reply',
-      description: `Record an answer to a human question, a ready result, or attention requiring human action, as the replies section says, and include its exact text as a separate paragraph in your assistant reply to the user; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. Reply limit: ${IM_WORDS} words.`,
+      description: `Record an answer, a ready result, or attention requiring human action. For a Router result, finish other work first and pass the entire user-facing message in text. The host publishes it and ends the turn. For other replies include the exact text as a separate paragraph. Result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose rule asks for a closing message. Reply limit: ${IM_WORDS} words.`,
       schema: z.object({
         trigger_id: z.string().optional().describe('The original human question, for an answer only.'),
         ticket_id: z.string().optional(),
@@ -214,11 +215,14 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         human_action: z.string().trim().min(1).optional().describe('Required for attention: the ticket\'s current attention question.'),
         text: z.string().min(1).max(20000),
       }).strict(),
-      execute: async args => {
+      execute: async (args, _signal, concludeTurn) => {
         const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
           ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
         await host.sendReplies(reply.id)
-        return { status: host.store.replyStatus(reply.id) ?? reply.status }
+        const receipt = host.store.receipts.get(reply.id)
+        // A second model step could paraphrase the receipt before the Outbox publishes its canonical text.
+        if (args.purpose === 'result' && routerSessionOfChannel(receipt?.channel)) concludeTurn?.()
+        return { status: receipt?.status ?? reply.status }
       },
     }),
     tool({
