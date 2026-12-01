@@ -13,7 +13,7 @@ The bundle defines two presets in `cordis.patch.yml`:
 - **`Superagent Router` (`dsh-superagent-router`):** visible in the DeepSeek Harness chat preset selector (`order: 20`). Select this preset in any new or existing chat conversation whenever you want Superagent to route tasks, dispatch background Executor Sessions, and relay results back to you.
 - **`Superagent Executor` (`dsh-superagent-worker`):** internal preset used automatically for `worker-<ticketId>` Sessions (`order: 999`). Do not select it manually for personal chat Sessions or disable either preset entry in `cordis.patch.yml`.
 
-Both presets run with `danger-full-access` as the operator's OS user. For stronger isolation, run the `superagent` profile under a dedicated OS user account.
+Router conversations use the permissions selected in DSH. Workers run with `danger-full-access` as the operator's OS user. For stronger isolation, run the `superagent` profile under a dedicated OS user account.
 
 ## Prerequisites
 
@@ -79,6 +79,8 @@ At startup, Setup verifies using the DeepSeek Harness subprocess service (stripp
 - **`<stateDir>/worker-gitconfig`:** isolated global git configuration (`user.useConfigOnly = true`, credential helpers disabled, interactive prompts disabled, Git LFS filters configured) verified with git 2.32+.
 
 ## Upgrade
+
+Pending reports and notices from single-Router installations resume in the previous main session recorded in SQLite. Delivery keeps the original message IDs for deduplication. If that session is missing or archived, the rows retain their errors and retry. A missing `master-id` can be recovered from the previous database backup.
 
 1. Wait until no Executor is mid-turn and stop `dsh superagent`.
 2. Back up `<stateDir>/orchestrator.sqlite`.

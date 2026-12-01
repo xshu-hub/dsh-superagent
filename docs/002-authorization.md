@@ -17,7 +17,7 @@ The Source records whether a message addresses the agent (`direct` for a message
 
 ### Subscriptions: continuing existing work
 
-Every message on a subscribed Thread reaches its subscribed Tickets as context. This delivery bypasses the gate and grants no new authority. Each Ticket remains limited by its Mandate.
+In a shared DSH Router conversation, each human message is evaluated separately before a selected Ticket can receive it. For other Sources with thread fan-out, every message on a subscribed Thread reaches its subscribed Tickets as context. This delivery bypasses the gate and grants no new authority. Each Ticket remains limited by its Mandate.
 
 A person's message on a Ticket's own Thread belongs to that Ticket's Executor to decide. The same applies when the Router Session attaches a message to a Ticket. While an Executor owns the message, it takes no Eval and gets no Decision. Each Executor either handles the request within its Ticket's scope or hands it back for routing elsewhere.
 
@@ -71,7 +71,7 @@ Explicit requests in `Superagent Router` conversations work in every mode.
 
 ## Resume and stop
 
-An ended Ticket keeps its Mandate. A person's message on one of its own Threads resumes the same work without a new Eval or Decision, provided Mandate revalidation against the current Policy still passes.
+An ended Ticket keeps its Mandate. A routed follow-up in a DSH conversation, or a person's message on one of its own subscription-based Threads, resumes the same work without a new Eval or Decision, provided Mandate revalidation against the current Policy still passes.
 
 Only three operations change a Mandate: accept creates it, a person's stop withdraws it, and failed revalidation revokes it. A Ticket stopped by a person (by asking the Router in chat to stop it) stays ended and receives nothing more; new work there requires a new accept.
 

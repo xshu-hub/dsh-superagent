@@ -253,9 +253,21 @@ describe('a worker whose work runs in the background', () => {
   /** The worker's last words, as its Session holds them. */
   const said = (sessionId: string, text: string) => {
     (h.agents.get(sessionId) as unknown as { session: { snapshotEvents: () => unknown[] } }).session.snapshotEvents =
-      () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }]
+      () => [{ type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text }] } } },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }]
   }
   const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60_000)
+  it('announces an interrupted turn while its background job is still accounted for', async () => {
+    const { sessionId, ticket } = await h.acceptedTicket(feishu('1', '@bot work'))
+    const job = h.jobs.run(sessionId)
+    const agent = h.agents.get(sessionId)! as unknown as { session: { snapshotEvents(): unknown[] } }
+    agent.session.snapshotEvents = () => [{ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } }]
+    idle(sessionId)
+    await vi.waitFor(() => expect(h.relays(h.routerId)).toContainEqual(expect.objectContaining({ summary: expect.stringContaining('turn interrupted') })))
+    expect(h.runtime.executor.liveWorker(ticket).runningJobs).toBe(1)
+    expect(h.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+    h.jobs.end(job)
+  })
   it('stays busy while its shell job runs, while allowing a second ticket to launch and run in parallel without queueing', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!

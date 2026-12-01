@@ -15,9 +15,10 @@ import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
-import { resultRelay } from '../app/notices.ts'
+import { reportRef, resultRelay } from '../app/notices.ts'
 import { routerSessionOfTicket } from '../sources/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
+import { inOwnedCheckout, provisionCheckout, verifyCheckout, worktreeIntent } from './worktree.ts'
 import { activeSubagentCount, cancelled, collectJob, inspectSessionJobs, inspectSessionSubagents, killJobs, runningJobs, stopBackground,
   stopSubagents, until, untilQuiet, type WorkerJobSnapshot, type WorkerSubagentSnapshot } from './background.ts'
 
@@ -193,6 +194,8 @@ export class DshExecutor implements Executor {
   private readonly left = new Map<string, { jobs: Set<string>; collect: AbortController }>()
   /** When a person's message typed into a worker's Session last started a turn, by ticket. */
   private readonly personal = new Map<string, string>()
+  /** Identifies the most recent status notification while an idle callback waits on the host. */
+  private readonly idleObservation = new WeakMap<Agent, { assignmentId: string; turn?: number }>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   /** Registers the `launch` and `delivery` effect handlers without concurrency limits (held only while processing is paused). */
@@ -209,7 +212,20 @@ export class DshExecutor implements Executor {
   }
   /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
-    return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
+    const settings = this.host.store.settings()
+    const execution = ticketExecution(ticket, outcome, settings, this.host.machine.stateDir)
+    const origin = sourceTrigger(this.host, ticket)
+    const sourceId = origin?.individuallyRouted && typeof origin.meta.workspaceId === 'string' ? origin.meta.workspaceId : ''
+    const id = outcome.workspaceId ?? sourceId
+    if (id) {
+      const workspace = this.host.context.workspaceRegistry?.list().find(item => item.id === id)
+      if (!workspace || this.host.store.tickets.list().some(item => item.execution?.directory === workspace.path)) {
+        throw new Error('Target workspace is unavailable. Choose a registered project from the candidate card.')
+      }
+      execution.target = { id, path: workspace.path }
+      execution.preparation = settings.executor.prepare.trim() ? 'custom' : 'detect'
+    }
+    return { ...ticket, execution }
   }
   /**
    * Runs the configured `executor.prepare` command for a new ticket workspace in its parent directory with the ticket's
@@ -220,7 +236,8 @@ export class DshExecutor implements Executor {
   private async prepareDirectory(ticket: Ticket): Promise<void> {
     const directory = ticket.execution?.directory ?? ''
     await mkdir(dirname(directory), { recursive: true })
-    const command = this.host.store.settings().executor.prepare.trim()
+    const command = ticket.execution?.preparation === 'directory' ? '' : this.host.store.settings().executor.prepare.trim()
+    if (ticket.execution?.preparation === 'custom' && !command) throw new PrepareFailed('The configured workspace prepare command was removed.')
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
@@ -285,6 +302,10 @@ export class DshExecutor implements Executor {
         // Recreate the worker session if it was externally deleted.
         if (!this.host.context.agents.get(sessionId as SessionId)) {
           await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+        }
+        if (ticket.execution?.worktree) {
+          const agent = this.host.context.agents.get(sessionId as SessionId)
+          if (!agent || !await this.canEnterWorker(agent, this.host.lifetime)) throw new Error('Worker checkout is unavailable; verify the ticket worktree before retrying.')
         }
         if (input) await this.deliverInput(ticket, assignment, input)
       } catch (error) {
@@ -432,7 +453,7 @@ export class DshExecutor implements Executor {
     })
   }
   private relay(ticket: Ticket, { id, text }: { id: string; text: string }): void {
-    this.host.sessions.relay(routerSessionOfTicket(this.host.store, ticket), id, text)
+    this.host.sessions.relay(routerSessionOfTicket(this.host.store, ticket), id, text, reportRef(ticket))
   }
   private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
     const current = () => {
@@ -442,10 +463,25 @@ export class DshExecutor implements Executor {
       return !!stored && liveTicket(stored) && latestAssignment(stored)?.id === assignment.id
     }
     const source = sourceTrigger(this.host, ticket)
-    const workspace = ticket.execution?.directory ?? ''
+    let execution = ticket.execution
     if (!current()) return
+    const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
+    // Merge execution metadata into the latest row; user follow-ups and stops can commit during any Git operation.
+    const saveExecution = (next: Execution) => {
+      const stored = this.host.store.tickets.get(ticket.id)!
+      stored.execution = next
+      this.host.store.tickets.save(stored)
+      execution = next
+    }
+    if (execution?.target && execution.preparation === 'detect') {
+      const intent = await worktreeIntent(this.host.context, execution.target.path, execution.name, signal)
+      if (!current()) return
+      saveExecution(intent ? { ...execution, preparation: 'forge', worktree: intent } : { ...execution, preparation: 'directory' })
+    }
+    const forge = execution?.worktree
+    const workspace = forge ? execution!.target!.path : execution?.directory ?? ''
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
-    if (!await stat(workspace).then(() => true, () => false)) {
+    if (!forge && !await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)
       if (!current()) return
     }
@@ -453,6 +489,15 @@ export class DshExecutor implements Executor {
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
     if (!current()) return
+    if (forge) {
+      const checkout = await provisionCheckout(this.host.context, agent, forge, signal)
+      // A stop during creation can still leave a real checkout; keep its location for inspection.
+      const saved = this.host.store.tickets.get(ticket.id)
+      if (saved?.execution?.worktree?.branch === checkout.branch && saved.execution.worktree.baseCommit === checkout.baseCommit) {
+        saveExecution({ ...saved.execution, directory: checkout.path, worktree: checkout })
+      }
+      if (!current()) return
+    }
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
     if (!current()) return
@@ -486,18 +531,40 @@ export class DshExecutor implements Executor {
     const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
+  /** Keep every host entry point in the checkout selected for this assignment, including direct user turns. */
+  private async canEnterWorker(agent: Agent, signal: AbortSignal): Promise<boolean> {
+    const ticket = this.ticketOf(agent)
+    const execution = ticket?.execution
+    if (execution?.preparation !== 'forge' && execution?.preparation !== 'detect') return true
+    const checkout = execution.worktree
+    if (!ticket || !liveTicket(ticket) || !checkout?.path || !inOwnedCheckout(this.host.context, agent, checkout)) return false
+    await verifyCheckout(this.host.context, { ...checkout, path: checkout.path }, signal)
+    const latest = this.host.store.tickets.get(ticket.id)
+    return !!latest && liveTicket(latest) && latestAssignment(latest)?.id === latestAssignment(ticket)?.id
+      && inOwnedCheckout(this.host.context, agent, checkout)
+  }
   /** Subscribes to host `agent/status`, `agent/inbox/claimed`, `session/event` and `agent/error` events for worker sessions. Call once at startup. */
   install(): void {
     const ctx = this.host.context
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
       // A turn that starts ends the look at its worker's background work; the turn's own idle looks afresh.
-      if (status === 'running') { this.settling.get(ticketOfSession(agent.id) ?? '')?.abort(); return }
+      if (status === 'running') {
+        this.idleObservation.delete(agent)
+        this.settling.get(ticketOfSession(agent.id) ?? '')?.abort()
+        return
+      }
       // The turn a stop of the worker's subagents woke and cancelled is no turn of the worker's.
       if (status !== 'idle' || cancelled.delete(agent) || this.host.closing()) return
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (ticket && assignment && liveTicket(ticket)) void this.background(this.workerIdle(ticket, assignment, agent))
     }))
+    this.disposers.push(ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+      const decision = await next()
+      if (decision.kind !== 'enter' || !ticketOfSession(agent.id)) return decision
+      if (await this.canEnterWorker(agent, signal)) return decision
+      return { kind: 'reject' }
+    }, { prepend: true }))
     // A person's message typed into a worker's Session, which the ticket does not record.
     this.disposers.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
       const ticketId = ticketOfSession(agent.id)
@@ -606,9 +673,19 @@ export class DshExecutor implements Executor {
     }
   }
   private async workerIdle(ticket: Ticket, idle: Assignment, agent: Agent): Promise<void> {
+    const events = agent.session.snapshotEvents()
+    const turn = events.findLast(event => event.type === 'turn/end' || event.type === 'turn/start')
+    const end = turn?.type === 'turn/end' ? turn.data : undefined
+    const previous = this.idleObservation.get(agent)
+    if (end && previous?.assignmentId === idle.id && previous.turn === end.turn) return
+    const observation = { assignmentId: idle.id, turn: end?.turn }
+    this.idleObservation.set(agent, observation)
+    const currentIdle = () => this.idleObservation.get(agent) === observation && agent.status === 'idle'
+      && this.host.context.agents.get(agent.id) === agent
+    const interrupted = end?.reason.kind === 'aborted' || end?.reason.kind === 'interrupted'
     await agent.whenIdle()
     // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
-    if (this.resuming.has(idle.id) || agent.status !== 'idle') return
+    if (this.resuming.has(idle.id) || !currentIdle()) return
     // A turn that ended as turns do starts the count of passing failures again.
     this.transient.delete(idle.id)
     // The ticket while the Assignment that went idle runs it.
@@ -627,6 +704,15 @@ export class DshExecutor implements Executor {
     if (!before || this.host.closing()) return
     // A turn a person started in the Session is the person's work, which goes on in the background as any turn's does.
     const report = runningAssignment(before)?.report, person = this.personal.get(ticket.id)
+    if (interrupted && end && runningAssignment(before)?.interruptedTurn !== end.turn) {
+      const summary = 'Worker turn interrupted. The ticket remains open for follow-up.'
+      this.host.store.atomic(() => {
+        const updated = handedOff(before) ? before : this.host.engine.report(ticket.id, { state: 'waiting', summary })
+        runningAssignment(updated)!.interruptedTurn = end.turn
+        this.host.store.tickets.save(updated)
+        this.relay(updated, resultRelay(updated, 'waiting', summary))
+      })
+    }
     // The worker read what reached it before a turn that ended: one it handed off with, or one whose background work ended.
     if (handedOff(before) && !(report && person && person > report.at)) {
       this.host.engine.turnEnded(ticket.id, idle.id)
@@ -645,7 +731,7 @@ export class DshExecutor implements Executor {
     try { quiet = await untilQuiet(this.host.context, agent, AbortSignal.any([this.host.lifetime, look.signal, limit.signal]), left) }
     finally { clearTimeout(timer); if (this.settling.get(ticket.id) === look) this.settling.delete(ticket.id) }
     const current = live()
-    if (this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
+    if (!currentIdle() || this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
     if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
     let stopped = ''
     if (!quiet) {
@@ -663,9 +749,11 @@ export class DshExecutor implements Executor {
     }
     // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
     if (handedOff(current)) return
-    const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
+    const last = end?.reason.kind === 'completed' ? events.findLast(event =>
+      event.type === 'assistant/message' && event.data.turn === end.turn && !event.data.interrupted) : undefined
     const text = last?.type === 'assistant/message'
       ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
+    if (interrupted && !stopped) return
     const said = [text, stopped].filter(Boolean).join('\n\n')
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''

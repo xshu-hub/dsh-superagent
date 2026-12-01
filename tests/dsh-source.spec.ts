@@ -7,15 +7,22 @@ import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
 import type { SessionFormatEvent, SessionFormatHeader } from '@deepseek-ai/dsh-session-format'
 import { SessionPersistenceNotFoundError, validateStoredEvents } from '@deepseek-ai/dsh-session-persistence'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import type { CreatedWorktree } from '@deepseek-ai/dsh-experimental-worktree'
+import { mkdtempSync, rmSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Runtime } from '../src/app/runtime.ts'
+import { Store } from '../src/app/store.ts'
+import { KV } from '../src/kv.ts'
+import { key } from '../src/core/index.ts'
+import { messageId } from '../src/app/delivery.ts'
+import { deferred } from './fixtures/async.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
 import {
-  ROUTER_PRESET, SOURCE, dshChannel, dshThreadKey, dshTriggerId, verifyDshChannel,
+  ROUTER_PRESET, SOURCE, dshChannel, dshThreadKey, dshTriggerId, routerToolSession, verifyDshChannel,
 } from '../src/sources/dsh.ts'
 import { testMachine } from './fixtures/deployment.ts'
 
@@ -57,12 +64,12 @@ interface Harness {
   stop(): Promise<void>
 }
 
-async function createHarness(options: { stateDir?: string } = {}): Promise<Harness> {
+async function createHarness(options: { stateDir?: string; persisted?: Map<string, SessionEvent[]>; beforeOpen?: (stateDir: string) => void } = {}): Promise<Harness> {
   const stateDir = options.stateDir ?? mkdtempSync(join(tmpdir(), 'dsh-source-'))
   const workspaceDir = mkdtempSync(join(tmpdir(), 'dsh-ws-'))
   const ctx = new Context()
   const archived: SessionId[] = []
-  const persisted = new Map<string, SessionEvent[]>()
+  const persisted = new Map<string, SessionEvent[]>(options.persisted)
   const agents = new Map<string, FakeDshAgent>()
   const liveSessions = new Map<string, Session>()
   const tools = new Map<string, Map<string, FakeTool>>()
@@ -194,10 +201,15 @@ async function createHarness(options: { stateDir?: string } = {}): Promise<Harne
     'git config -z --show-scope --get-regexp ^(credential\\..*|http\\..*extraheader)$': 'global\0credential.helper\n\0',
   }
   const subprocess = {
-    spawn: (spec: { argv: readonly string[] }) => {
+    spawn: (spec: { argv: readonly string[]; cwd: string }) => {
       const argv = [...spec.argv]
       if (argv[0] === 'cmd.exe' && argv[1] === '/d' && argv[2] === '/c') argv.splice(0, 3)
       while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
+      if (argv[0] === 'git' && ['rev-parse', 'symbolic-ref', 'show-ref'].includes(argv[1]!)) {
+        const result = spawnSync('git', argv.slice(1), { cwd: spec.cwd, encoding: 'utf8' })
+        return { done: Promise.resolve({ exitCode: result.status, signal: result.signal }),
+          collected: { stdout: reader(result.stdout ?? ''), stderr: reader(result.stderr ?? '') } }
+      }
       return { done: Promise.resolve({ exitCode: 0, signal: null }), collected: { stdout: reader(answers[argv.join(' ')] ?? ''), stderr: reader('') } }
     },
   }
@@ -263,6 +275,7 @@ async function createHarness(options: { stateDir?: string } = {}): Promise<Harne
 
   for (const [name, service] of Object.entries({
     agents: agentsService,
+    agentPresets: {},
     sessions: sessionsService,
     llm: { resolveCallConfig: async (value: unknown) => value },
     workspaceRegistry,
@@ -273,6 +286,7 @@ async function createHarness(options: { stateDir?: string } = {}): Promise<Harne
     webServer: { host: '127.0.0.1', port: 3082, register: () => () => {} },
   })) ctx.reflect.provide(name, service)
 
+  options.beforeOpen?.(stateDir)
   const runtime = new Runtime(ctx, testMachine({ stateDir }), () => {})
   await runtime.ready
 
@@ -316,6 +330,120 @@ describe('DSH Superagent Router Source', () => {
     await harness?.stop()
     harness = undefined
     vi.restoreAllMocks()
+  })
+
+  it('keeps permission selection independent of Router creation, switching, resume and release', async () => {
+    harness = await createHarness()
+    const { ctx, runtime, tools } = harness
+    const set = vi.spyOn(ctx.permissionPresets, 'set')
+    const user = harness.createChatSession('switch-router', { preset: 'standard' })
+    const select = (preset: string) => {
+      ctx.emit('agent-preset/selected', user.id, preset)
+    }
+    select(ROUTER_PRESET)
+    expect(tools.get(user.id)?.has('orchestrator_route')).toBe(true)
+    select('standard')
+    expect(tools.get(user.id)?.has('orchestrator_route')).toBe(false)
+    select(ROUTER_PRESET)
+    const fresh = harness.createChatSession('fresh-router')
+    await runtime.sessions.ensure(fresh.id, harness.workspaceDir, 'Router', 'orchestrator')
+    expect(set).not.toHaveBeenCalled()
+    await runtime.sessions.ensure(workerSessionId('perm'), harness.workspaceDir, 'Worker', 'worker')
+    expect(set).toHaveBeenCalledTimes(1)
+    expect(set.mock.calls[0]?.[1]).toBe('danger-full-access')
+  })
+
+  it.each(['relay', 'notice'] as const)('keeps %s ordered per session across a stalled delivery, backoff and retry', async kind => {
+    harness = await createHarness()
+    const { runtime, ctx } = harness
+    const a = harness.createChatSession('busy-router'), b = harness.createChatSession('free-router')
+    const hold = deferred<void>()
+    const original = ctx.sessionController.resolveAgent.bind(ctx.sessionController)
+    let stall = true
+    vi.spyOn(ctx.sessionController, 'resolveAgent').mockImplementation(async id => {
+      if (stall && id === a.id) {
+        await hold.promise
+        return { error: { code: 'session/agent-busy' } } as Awaited<ReturnType<typeof original>>
+      }
+      return original(id)
+    })
+    const enqueue = (id: string, text: string) => kind === 'relay'
+      ? runtime.sessions.relay(id, text, text)
+      : runtime.sessions.notify(id, text, { text }, text)
+    const messages = (agent: FakeDshAgent) => (kind === 'relay' ? agent.steered : agent.injected)
+      .map(m => m.content[0]?.type === 'text' ? m.content[0].text : '')
+    const wanted = (text: string) => kind === 'relay' ? text : JSON.stringify({ text })
+    try {
+      enqueue(a.id, 'first'); enqueue(a.id, 'second'); enqueue(b.id, 'other')
+      await vi.waitFor(() => expect(messages(b)).toEqual([wanted('other')]))
+      expect(messages(a)).toEqual([])
+    } finally { hold.resolve() }
+    await runtime.effects.idle(kind)
+    expect(runtime.effects.pending(kind, a.id + ':first')).toBe(true)
+    enqueue(b.id, 'during-backoff')
+    await runtime.effects.idle(kind)
+    expect(messages(b)).toEqual([wanted('other'), wanted('during-backoff')])
+    expect(messages(a)).toEqual([])
+    stall = false
+    runtime.store.db.prepare('UPDATE effect SET due=0 WHERE kind=?').run(kind)
+    await runtime.effects.idle(kind)
+    expect(messages(a)).toEqual([wanted('first'), wanted('second')])
+  })
+
+  it.each(['available', 'archived', 'missing', 'unknown'] as const)('recovers the old SQLite queue when its previous Router is %s', async target => {
+    const hasMaster = target !== 'unknown'
+    harness = await createHarness({ beforeOpen: stateDir => {
+      const old = new Store(join(stateDir, 'orchestrator.sqlite'))
+      try {
+        if (hasMaster) old.set('master-id', 'previous-router')
+        const insert = old.db.prepare('INSERT INTO effect(kind,key,value,seq,due,since,attempts,generation) VALUES(?,?,?,?,?,?,2,3)')
+        const later = Number.MAX_SAFE_INTEGER, since = new Date().toISOString()
+        insert.run('relay', 'old-report', JSON.stringify({ text: 'report' }), 1, later, since)
+        insert.run('notice', 'old-notice', JSON.stringify({ value: { n: 1 }, summary: 'status' }), 2, later, since)
+        insert.run('relay', 'old-duplicate', JSON.stringify({ text: 'already delivered' }), 3, later, since)
+        insert.run('relay', 'new:report', JSON.stringify({ sessionId: 'new', text: 'new report' }), 4, later, since)
+      } finally { old.close() }
+    } })
+    const { runtime } = harness
+    let previous = harness.createChatSession('previous-router')
+    const current = harness.createChatSession('new')
+    if (target === 'archived') harness.archived.push(previous.id)
+    if (target === 'missing') {
+      harness.agents.delete(previous.id)
+      harness.persisted.delete(previous.id)
+    }
+    const duplicateId = runtime.sessions.promptedId('old-duplicate')
+    const alreadyDelivered: UserMessage = { id: duplicateId, role: 'user', content: [{ type: 'text', text: 'already delivered' }],
+      source: { kind: 'dsh-superagent', form: 'relay' } }
+    previous.inbox.nextStep.push(alreadyDelivered)
+    const rows = runtime.store.db.prepare('SELECT key, value, attempts, generation, due FROM effect ORDER BY seq').all()
+    expect(rows[0]).toMatchObject({ key: 'old-report', attempts: 2, generation: 3, due: Number.MAX_SAFE_INTEGER })
+    expect(JSON.parse(String(rows[0]!.value)).sessionId).toBe(hasMaster ? previous.id : undefined)
+    runtime.store.db.exec('UPDATE effect SET due=0')
+    await runtime.effects.idle()
+    expect(current.steered.map(m => m.id)).toEqual([runtime.sessions.promptedId('new:report')])
+    if (target === 'archived' || target === 'missing') {
+      const pending = runtime.store.db.prepare("SELECT error FROM effect WHERE key IN ('old-report','old-notice')").all()
+      expect(pending.map(row => row.error)).toEqual([expect.stringContaining(target), expect.stringContaining(target)])
+      if (target === 'archived') harness.archived.length = 0
+      else {
+        previous = harness.createChatSession('previous-router')
+        previous.inbox.nextStep.push(alreadyDelivered)
+      }
+      runtime.store.db.exec('UPDATE effect SET due=0')
+      await runtime.effects.idle()
+    }
+    if (hasMaster) {
+      expect(previous.steered.map(m => m.id)).toEqual([runtime.sessions.promptedId('old-report')])
+      expect(previous.injected.map(m => m.id)).toEqual([messageId('notice:old-notice:' + key('{"n":1}'))])
+      expect(runtime.effects.pending('relay')).toBe(false)
+      expect(runtime.effects.pending('notice')).toBe(false)
+    } else {
+      expect(previous.steered).toEqual([])
+      expect(previous.injected).toEqual([])
+      expect(runtime.store.db.prepare('SELECT error FROM effect WHERE key=?').get('old-report')?.error).toContain('no destination')
+      expect(runtime.effects.pending('notice', 'old-notice')).toBe(true)
+    }
   })
 
   it('decorates Superagent Router sessions synchronously on creation, injects candidate cards inline in pre-step, and ignores standard sessions', async () => {
@@ -379,7 +507,7 @@ describe('DSH Superagent Router Source', () => {
     expect(runtime.store.triggers.get(dshTriggerId('u-std'))).toBeUndefined()
   })
 
-  it('fans out follow-ups inline to the live Ticket and routes worker relays strictly back to each Ticket\'s own Router Session', async () => {
+  it('routes follow-ups to the selected Ticket and routes worker relays strictly back to each Ticket\'s own Router Session', async () => {
     harness = await createHarness()
     const { runtime } = harness
     const routerA = harness.createChatSession('router-a')
@@ -399,16 +527,18 @@ describe('DSH Superagent Router Source', () => {
     await runtime.pump()
     await runtime.idle()
 
-    // Follow-up in routerA attaches inline follow_up notice and fans out directly to ticketA without starting an Eval.
+    // Shared Router input reaches a Worker only after selecting a ticket.
     const followDecision = await harness.submitMessage(routerA, {
       id: 'a-2' as MessageId, role: 'user', content: [{ type: 'text', text: 'Also align the icon' }], source: { kind: 'user' },
     })
     const followMessages = followDecision.kind === 'enter' ? followDecision.messages : []
     expect(followMessages).toHaveLength(2)
     expect(JSON.parse(followMessages[1]!.content[0]!.type === 'text' ? followMessages[1]!.content[0]!.text : '{}')).toMatchObject({
-      kind: 'follow_up',
+      kind: 'candidate',
       trigger_id: dshTriggerId('a-2'),
     })
+    expect(runtime.store.triggers.disposition(dshTriggerId('a-2'))?.fanout).toEqual([])
+    await harness.runTool('router-a', 'orchestrator_route', { decisions: [{ kind: 'attach', ticket_id: ticketA, trigger_id: dshTriggerId('a-2') }] })
     const threadA = runtime.store.threads.get(dshThreadKey('router-a'))!
     expect(threadA.evaluating).toBeUndefined()
     expect(runtime.store.tickets.get(ticketA)!.inputs.some(input => input.kind === 'trigger' && input.triggerId === dshTriggerId('a-2'))).toBe(true)
@@ -427,16 +557,503 @@ describe('DSH Superagent Router Source', () => {
     })
     await runtime.pump()
     await runtime.idle()
+    await harness.runTool('router-a', 'orchestrator_route', { decisions: [{ kind: 'attach', ticket_id: ticketA, trigger_id: dshTriggerId('a-3') }] })
     const resumed = runtime.store.tickets.get(ticketA)!
     expect(resumed.ended).toBeUndefined()
     expect(resumed.inputs.some(input => input.kind === 'resumed')).toBe(true)
     void ticketB
   })
 
+  const human = (id: string, text: string): UserMessage => ({
+    id: id as MessageId, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }],
+  })
+  async function acceptIn(h: Harness, label: string) {
+    const cwd = mkdtempSync(join(h.workspaceDir, label))
+    const workspace = await h.ctx.workspaceRegistry.create(cwd)
+    const router = h.createChatSession('router-' + label, { cwd, workspaceId: workspace.id })
+    await h.submitMessage(router, human(label, 'Work on ' + label))
+    const reply = await h.runTool(router.id, 'orchestrator_route', { decisions: [{
+      kind: 'accept', trigger_id: dshTriggerId(label), title: label, worktree_name: 'work', acknowledgement: 'Working on it.',
+    }] })
+    const id = (reply.results as { ticket: { ticket_id: string } }[])[0]!.ticket.ticket_id
+    await h.runtime.idle()
+    return { router, worker: h.agents.get(workerSessionId(id))!, id, cwd }
+  }
+  // Use real repositories and branch registration. Only the Forge Session service is controlled so tests
+  // can stop between Git creation, Session recording and publication of the ticket's execution directory.
+  function gitWorkspace(h: Harness, name: string) {
+    const path = realpathSync.native(mkdtempSync(join(h.workspaceDir, name)))
+    const git = (...args: string[]) => execFileSync('git', ['-C', path, ...args], { encoding: 'utf8' }).trim()
+    git('init', '-q')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-q', '--allow-empty', '-m', 'base')
+    return path
+  }
+  function installForge(h: Harness, checkpoint: (record: CreatedWorktree, save: () => void) => Promise<void>) {
+    const cwd = new Map<string, string>(), records = new Map<string, CreatedWorktree>()
+    h.ctx.reflect.provide('workingDirectory', {
+      ensure: async (agent: Agent) => cwd.get(agent.id) ?? agent.session.header.cwd,
+      get: (session: Session) => cwd.get(session.id) ?? session.header.cwd,
+      set: async (agent: Agent, path: string) => { cwd.set(agent.id, path); return path },
+    })
+    h.ctx.reflect.provide('sessionProjections', { snapshot: (session: Session) => {
+      const record = records.get(session.id)
+      return { values: { worktree: record ? [{ owned: true, worktree: record }] : [] } }
+    } })
+    const create = vi.fn(async (agent: Agent, request: { name: string; from: string }) => {
+      const root = realpathSync.native(agent.session.header.cwd!)
+      const path = join(root, request.name)
+      execFileSync('git', ['-C', root, 'worktree', 'add', '-q', '-b', request.name, path, request.from], { stdio: 'pipe' })
+      const record = { repositoryRoot: root, path, branch: request.name, baseCommit: request.from }
+      await checkpoint(record, () => { cwd.set(agent.id, path); records.set(agent.id, record) })
+      return record
+    })
+    h.ctx.reflect.provide('worktrees', { create })
+    return create
+  }
+  async function newTicket(h: Harness, router: FakeDshAgent, label: string, workspaceId: string) {
+    await h.submitMessage(router, human(label, 'Start ' + label))
+    const result = await h.runTool(router.id, 'orchestrator_route', { decisions: [{
+      kind: 'accept', trigger_id: dshTriggerId(label), title: label, worktree_name: 'work', workspace_id: workspaceId,
+      acknowledgement: 'Accepted ' + label,
+    }] })
+    return (result.results as { ticket: { ticket_id: string } }[])[0]!.ticket.ticket_id
+  }
+
+  it('identifies each input in a single native turn and resolves explicit board numbers', async () => {
+    const h = harness = await createHarness()
+    const router = h.createChatSession('burst')
+    const first = human('first', 'Build the login form'), second = human('second', 'Export invoices')
+    const cards = (step: PreStepDecision) => step.kind === 'enter'
+      ? step.messages.flatMap(message => message.source.kind === 'dsh-superagent' && message.content[0]?.type === 'text'
+        ? [JSON.parse(message.content[0].text)] : []) : []
+    expect(cards(await h.submitMessage(router, first, { kind: 'enter', messages: [first, second] }))).toMatchObject([
+      { kind: 'candidate', trigger_id: dshTriggerId('first') }, { kind: 'queued_candidate', trigger_id: dshTriggerId('second') },
+    ])
+    const accept = (name: string) => ({ kind: 'accept', title: name, trigger_id: dshTriggerId(name),
+      worktree_name: name, acknowledgement: 'Starting ' + name })
+    const route = (decisions: object[]) => h.runTool(router.id, 'orchestrator_route', { decisions })
+    expect(await route([{ ...accept('first'), workspace_id: 'missing-project' }])).toMatchObject({
+      results: [{ refused: expect.stringContaining('workspace') }],
+    })
+    expect(h.runtime.store.tickets.list()).toHaveLength(0)
+    const reply = await route([accept('first'), accept('second')])
+    expect(reply.results).toMatchObject([{ decision: 'accept' }, { decision: 'accept' }])
+    const tickets = (reply.results as { ticket: { ticket_id: string } }[]).map(item => item.ticket.ticket_id)
+    expect(new Set(tickets).size).toBe(2)
+    const byNumber = h.runtime.store.tickets.list().sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    const ambiguous = human('which', 'Change the format')
+    await h.submitMessage(router, ambiguous)
+    await route([{ kind: 'ignore', trigger_id: dshTriggerId('which'), reason: 'awaiting target clarification' }])
+    expect(h.runtime.store.triggers.disposition(dshTriggerId('which'))?.fanout).toEqual([])
+    const clarification = human('clarified', 'For SA-2. What is SA-999?')
+    expect(cards(await h.submitMessage(router, clarification))).toMatchObject([{ named_tickets: [
+      { ref: 'SA-2', ticket_id: byNumber[1]!.id }, { ref: 'SA-999', ticket_id: null },
+    ] }])
+    await route([{ kind: 'attach', trigger_id: dshTriggerId('which'), ticket_id: byNumber[1]!.id },
+      { kind: 'ignore', trigger_id: dshTriggerId('clarified'), reason: 'Target clarified' }])
+    expect(h.runtime.store.triggers.disposition(dshTriggerId('which'))?.fanout).toEqual([byNumber[1]!.id])
+  })
+
+  it('reports a disabled Forge service before delivering Git work to the Worker', async () => {
+    const h = harness = await createHarness(), router = h.createChatSession('missing-forge')
+    const target = await h.ctx.workspaceRegistry.create(gitWorkspace(h, 'noforge'))
+    const id = await newTicket(h, router, 'needs-forge', target.id)
+    await h.runtime.idle()
+    expect(h.runtime.store.tickets.get(id)?.assignments.at(-1)?.report).toMatchObject({
+      state: 'failed', summary: expect.stringContaining('Change requests & worktrees'),
+    })
+    expect(h.agents.get(workerSessionId(id))?.inbox.nextTurn).toEqual([])
+    expect(execFileSync('git', ['-C', target.path, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' }).match(/^worktree /gm)).toHaveLength(1)
+  })
+
+  it('routes and stops individual tickets in one chat while another project is still provisioning', async () => {
+    const h = harness = await createHarness()
+    const router = h.createChatSession('shared')
+    const a = await h.ctx.workspaceRegistry.create(gitWorkspace(h, 'login'))
+    const b = await h.ctx.workspaceRegistry.create(gitWorkspace(h, 'export'))
+    const started = deferred(), release = deferred()
+    installForge(h, async (record, save) => {
+      if (record.repositoryRoot === a.path) { started.resolve(); await release.promise }
+      save()
+    })
+    const login = await newTicket(h, router, 'login', a.id)
+    try {
+      await started.promise
+      const worker = h.agents.get(workerSessionId(login))!
+      expect((await h.submitMessage(worker, human('premature', 'start now'))).kind).toBe('reject')
+      const invoice = await newTicket(h, router, 'export', b.id)
+      await vi.waitFor(() => {
+        const ticket = h.runtime.store.tickets.get(invoice)!
+        expect(ticket.execution?.worktree?.path, ticket.assignments.at(-1)?.report?.summary).toBeTruthy()
+      })
+      const route = (id: string, kind: string, ticket: string) => h.runTool(router.id, 'orchestrator_route', {
+        decisions: [{ kind, trigger_id: dshTriggerId(id), ticket_id: ticket, reason: 'User requested stop' }],
+      })
+      await h.submitMessage(router, human('csv', 'Export as CSV'))
+      expect(h.runtime.store.triggers.disposition(dshTriggerId('csv'))?.fanout).toEqual([])
+      await route('csv', 'attach', invoice)
+      await route('csv', 'attach', invoice)
+      expect(await route('csv', 'attach', login)).toMatchObject({ results: [{ refused: expect.any(String) }] })
+      expect(h.runtime.store.triggers.disposition(dshTriggerId('csv'))?.fanout).toEqual([invoice])
+      await h.submitMessage(router, human('stop-login', 'Stop login'))
+      await route('stop-login', 'stop', login)
+      expect(await route('stop-login', 'stop', invoice)).toMatchObject({ results: [{ refused: expect.any(String) }] })
+      expect(h.runtime.store.tickets.get(invoice)?.ended).toBeUndefined()
+    } finally { release.resolve() }
+    await h.runtime.idle()
+    expect(h.runtime.store.tickets.get(login)?.ended?.outcome).toBe('stopped')
+    expect(h.runtime.store.tickets.get(login)?.execution?.worktree?.path).toBeTruthy()
+    expect(h.agents.get(workerSessionId(login))?.inbox.nextTurn).toEqual([])
+  })
+
+  it.each([true, false])('reconciles a partially recorded checkout without resetting it (ownership recorded=%s)', async recorded => {
+    const h = harness = await createHarness(), router = h.createChatSession('recover')
+    const target = await h.ctx.workspaceRegistry.create(gitWorkspace(h, 'recover'))
+    let path = ''
+    const create = installForge(h, async (record, save) => {
+      path = record.path
+      writeFileSync(join(path, 'unfinished.txt'), 'unfinished')
+      if (recorded) save()
+      throw new Error('Interrupted before SQLite recorded the checkout')
+    })
+    const id = await newTicket(h, router, 'recover', target.id)
+    await h.runtime.idle()
+    expect(h.runtime.store.tickets.get(id)?.execution?.worktree?.path).toBeUndefined()
+    await h.runTool(router.id, 'orchestrator_ticket_retry', { ticket_id: id })
+    await h.runtime.idle()
+    const ticket = h.runtime.store.tickets.get(id)!
+    expect(ticket.execution?.worktree?.path, ticket.assignments.at(-1)?.report?.summary).toBe(recorded ? path : undefined)
+    expect(ticket.assignments.at(-1)?.report?.state === 'failed').toBe(!recorded)
+    expect(create).toHaveBeenCalledTimes(recorded ? 1 : 2)
+    expect(execFileSync('git', ['-C', path, 'status', '--porcelain'], { encoding: 'utf8' })).toContain('unfinished.txt')
+  })
+
+  function select(h: Harness, router: FakeDshAgent, preset: string) {
+    const session = router.session as unknown as { append(type: string, data: { agentPreset: string }): void }
+    session.append('agent-preset/selected', { agentPreset: preset })
+    h.ctx.emit('agent-preset/selected', router.id, preset)
+  }
+  function say(session: Session, turn: number, text: string, partial = false) {
+    session.append('step/start', { turn, step: 1 })
+    session.append('assistant/message', { turn, step: 1, ...(partial ? { interrupted: true as const } : {}),
+      message: { id: ('reply-' + turn) as MessageId, role: 'assistant', content: [{ type: 'text', text }],
+        source: { kind: 'model', provider: 'test', model: 'test' } },
+      stream: [{ type: 'text-chunks', time0: Date.now(), index: 0, dt: [0], texts: [text] }] }, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 1 })
+  }
+  it.each([false, true])('relays a native interruption without old or partial output (partial=%s)', async partial => {
+    const h = harness = await createHarness()
+    const { worker, id, router } = await acceptIn(h, 'alpha')
+    const session = worker.session
+    session.append('turn/start', { turn: 1 })
+    say(session, 1, 'old progress')
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    session.append('turn/start', { turn: 2 })
+    if (partial) say(session, 2, 'unfinished draft', true)
+    session.append('turn/end', { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+    worker.status = 'idle'
+    const idle = () => h.ctx.emit('agent/status', { agent: worker, status: 'idle' } as never)
+    idle()
+    await vi.waitFor(() => expect(JSON.stringify(router.steered)).toContain('turn interrupted'))
+    idle()
+    await h.runtime.idle()
+    expect(JSON.stringify(router.steered)).not.toMatch(/old progress|unfinished draft/)
+    expect(router.steered).toHaveLength(1)
+    expect(h.runtime.store.tickets.get(id)?.ended).toBeUndefined()
+    await h.submitMessage(router, human('stop', 'Stop this ticket'))
+    await h.runTool(router.id, 'orchestrator_route', { decisions: [
+      { kind: 'stop', ticket_id: id, trigger_id: dshTriggerId('stop'), reason: 'User requested stop' },
+    ] })
+    idle()
+    await h.runtime.idle()
+    expect(h.runtime.store.tickets.get(id)?.ended?.outcome).toBe('stopped')
+  })
+
+  it('isolates workspace delivery and only replays the current question after a preset switch', async () => {
+    const h = harness = await createHarness()
+    const a = await acceptIn(h, 'alpha'), b = await acceptIn(h, 'beta')
+    expect(a.worker.session.header.cwd).not.toBe(b.worker.session.header.cwd)
+    for (const [label, chat] of [['alpha', a], ['beta', b]] as const) {
+      expect(h.runtime.store.triggers.get(dshTriggerId(label))?.meta.workspacePath).toBe(chat.cwd)
+      expect(chat.worker.session.header.cwd).toBe(h.runtime.store.tickets.get(chat.id)?.execution?.directory)
+    }
+    const oldRoute = h.tools.get(a.router.id)!.get('orchestrator_route')!
+    select(h, a.router, 'standard')
+    await expect(async () => oldRoute.execute({}, { signal: new AbortController().signal })).rejects.toThrow('no longer a Superagent Router')
+    await h.runTool(a.worker.id, 'orchestrator_report', { state: 'blocked', summary: 'Superseded status' })
+    await h.runtime.idle()
+    for (const question of ['First question?', 'Replacement question?']) {
+      await h.runTool(a.worker.id, 'orchestrator_report', { state: 'progress', summary: question, human_action: question })
+      await h.runtime.idle()
+    }
+    await h.runTool(b.worker.id, 'orchestrator_report', { state: 'ready', summary: 'beta result' })
+    await h.runtime.idle()
+    expect(JSON.stringify(b.router.steered)).toContain('beta result')
+    expect(a.router.steered).toHaveLength(0)
+    const current = h.runtime.store.tickets.get(a.id)!.attention!.id
+    select(h, a.router, ROUTER_PRESET)
+    h.runtime.store.db.prepare("UPDATE effect SET due=0 WHERE kind='relay'").run()
+    await h.runtime.effects.idle('relay')
+    expect(a.router.steered).toHaveLength(1)
+    expect(JSON.stringify(a.router.steered)).toContain('Replacement question?')
+    const privateMessage = human('worker-direct', 'Use the alternate port')
+    h.ctx.emit('agent/inbox/claimed', { agent: a.worker, message: privateMessage } as never)
+    await h.submitMessage(a.worker, privateMessage)
+    expect(h.runtime.store.triggers.get(dshTriggerId('worker-direct'))).toBeUndefined()
+    expect(h.runtime.store.tickets.get(a.id)?.attention?.id).toBe(current)
+  })
+
+  it('handles repeated idle notifications for the same completed Worker turn once', async () => {
+    const h = harness = await createHarness()
+    const { worker, router } = await acceptIn(h, 'idle-twice')
+    worker.session.append('turn/start', { turn: 1 })
+    say(worker.session, 1, 'one handoff')
+    worker.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    worker.status = 'idle'
+    const idle = () => h.ctx.emit('agent/status', { agent: worker, status: 'idle' } as never)
+    idle()
+    await vi.waitFor(() => expect(router.steered).toHaveLength(1))
+    idle()
+    await new Promise(resolve => setImmediate(resolve))
+    await h.runtime.idle()
+    expect(router.steered).toHaveLength(1)
+  })
+
+  it('ignores the old idle callback when a newer Worker turn has already completed', async () => {
+    const h = harness = await createHarness()
+    const { worker, router, id } = await acceptIn(h, 'overlap')
+    const hold = deferred<void>()
+    vi.spyOn(worker, 'whenIdle').mockImplementationOnce(() => hold.promise)
+    const finish = (turn: number, text: string) => {
+      worker.status = 'running'
+      h.ctx.emit('agent/status', { agent: worker, status: 'running' } as never)
+      worker.session.append('turn/start', { turn })
+      say(worker.session, turn, text)
+      worker.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+      worker.status = 'idle'
+      h.ctx.emit('agent/status', { agent: worker, status: 'idle' } as never)
+    }
+    finish(1, 'obsolete output')
+    finish(2, 'current output')
+    const report = () => h.runtime.store.tickets.get(id)?.assignments.at(-1)?.report?.summary
+    try { await vi.waitFor(() => expect(report()).toBe('current output')) } finally { hold.resolve() }
+    await new Promise(resolve => setImmediate(resolve))
+    await h.runtime.idle()
+    expect(report()).toBe('current output')
+    expect(JSON.stringify(router.steered)).not.toContain('obsolete output')
+  })
+
+  it.each([['\n\n', 'Saved.'], ['\r\n  \r\n', 'Saved.'], ['\n\n', 'First part.\n\nSecond part.']])(
+    'recognizes complete receipt paragraphs surrounded by other reply text (%j, %j)', async (separator, receiptText) => {
+      const h = harness = await createHarness()
+      const router = h.createChatSession('paragraph')
+      router.status = 'running'
+      const message = { id: 'paragraph', kind: 'reply' as const, channel: dshChannel(router.id), text: receiptText }
+      router.session.append('turn/start', { turn: 1 })
+      routerToolSession.run(router.id, () => h.runtime.outbox.send(message))
+      say(router.session, 1, ['First paragraph.', message.text, 'Final paragraph.'].join(separator))
+      await h.ctx.sessions.flush(router.session)
+      expect(await verifyDshChannel(h.ctx, h.runtime.store.receipts.get(message.id)!)).toBe('sent')
+      expect(router.inbox.nextTurn).toHaveLength(0)
+    })
+
+  it('keeps ordinary user input when withdrawn recovery and human messages are claimed together', async () => {
+    const h = harness = await createHarness()
+    const router = h.createChatSession('withdraw')
+    const message = { id: 'obsolete', kind: 'reply' as const, channel: dshChannel(router.id), text: 'Obsolete question?' }
+    h.runtime.outbox.send(message)
+    await h.runtime.outbox.sent()
+    const recovery = router.inbox.nextTurn.shift()!
+    h.runtime.outbox.withdraw(message.id)
+    const input = human('new-topic', 'Here is another request.')
+    const result = await h.submitMessage(router, recovery, { kind: 'enter', messages: [recovery, input] })
+    expect(result.kind === 'enter' && result.messages).toContain(input)
+    expect(h.runtime.store.triggers.get(dshTriggerId('new-topic'))).toBeDefined()
+    expect(router.session.snapshotEvents().filter(event => event.type === 'assistant/message')).toHaveLength(0)
+    expect(h.runtime.outbox.status(message.id)).toBeUndefined()
+  })
+
+  it('revalidates a queued worker question at model admission and restores its original destination', async () => {
+    const h = harness = await createHarness()
+    const { worker, router } = await acceptIn(h, 'inbox')
+    await h.runTool(worker.id, 'orchestrator_report', { state: 'progress', summary: 'Question', human_action: 'Which port?' })
+    await h.runtime.idle()
+    const question = router.inbox.nextStep.shift()!
+    select(h, router, 'standard')
+    const ordinary = human('normal-chat', 'Ordinary chat')
+    const decision = await h.submitMessage(router, question, { kind: 'enter', messages: [question, ordinary] })
+    expect(decision).toEqual({ kind: 'enter', messages: [ordinary] })
+    expect(h.runtime.store.triggers.get(dshTriggerId('normal-chat'))).toBeUndefined()
+    await h.runtime.effects.idle('relay')
+    select(h, router, ROUTER_PRESET)
+    h.runtime.store.db.exec("UPDATE effect SET due=0 WHERE kind='relay'")
+    await h.runtime.effects.idle('relay')
+    const restored = router.inbox.nextStep.shift()!
+    expect(restored.id).toBe(question.id)
+    expect((await h.submitMessage(router, restored)).kind).toBe('enter')
+    expect(router.session.snapshotEvents().filter(event => event.type === 'user/message' && event.data.id === question.id)).toHaveLength(1)
+  })
+
+  it('delivers B while A is stuck reading persistent history', async () => {
+    const h = harness = await createHarness()
+    const a = h.createChatSession('slow-receipt'), b = h.createChatSession('free-receipt')
+    const gate = deferred<void>(), started = deferred<void>()
+    const original = h.ctx.sessionPersistence.open.bind(h.ctx.sessionPersistence)
+    vi.spyOn(h.ctx.sessionPersistence, 'open').mockImplementation(async (...args) => {
+      if (args[0] === a.id) { started.resolve(); await gate.promise }
+      return original(...args)
+    })
+    const send = (router: FakeDshAgent) => h.runtime.outbox.send({
+      id: router.id, kind: 'reply', text: 'Delivered to ' + router.id, channel: dshChannel(router.id),
+    })
+    send(a)
+    await started.promise
+    try {
+      send(b)
+      await vi.waitFor(() => expect(b.inbox.nextTurn).toHaveLength(1))
+      let finished = false
+      const ownReceipt = h.runtime.outbox.sent(b.id).then(() => { finished = true })
+      await vi.waitFor(() => expect(finished).toBe(true))
+      await ownReceipt
+      expect(a.inbox.nextTurn).toHaveLength(0)
+    } finally {
+      gate.resolve()
+      await h.runtime.outbox.sent()
+    }
+  })
+
+  it('retries a claimed relay rejected by the host and drops a superseded question already in the inbox', async () => {
+    const h = harness = await createHarness()
+    const { router, worker } = await acceptIn(h, 'rejected')
+    const ask = async (question: string) => {
+      await h.runTool(worker.id, 'orchestrator_report', { state: 'progress', summary: question, human_action: question })
+      await h.runtime.idle()
+    }
+    await ask('First question?')
+    const first = router.inbox.nextStep.shift()!
+    expect(await h.submitMessage(router, first, { kind: 'reject' })).toEqual({ kind: 'reject' })
+    expect(h.runtime.effects.pending('relay')).toBe(true)
+    h.runtime.store.db.exec("UPDATE effect SET due=0 WHERE kind='relay'")
+    await h.runtime.effects.idle('relay')
+    const retry = router.inbox.nextStep.shift()!
+    expect(retry.id).toBe(first.id)
+    await ask('Second question?')
+    expect(await h.submitMessage(router, retry)).toEqual({ kind: 'reject' })
+    const current = router.inbox.nextStep.shift()!
+    await h.submitMessage(router, current)
+    const seen = router.session.snapshotEvents().flatMap(event => event.type === 'user/message' ? [event.data.id] : [])
+    expect(seen).not.toContain(first.id)
+    expect(seen.filter(id => id === current.id)).toHaveLength(1)
+  })
+
+  it('replays a lost inbox after restart and skips a relay already committed to the same session', async () => {
+    const sid = SessionId('cold-inbox')
+    const committed = 'cold-inbox:committed', lost = 'cold-inbox:lost', later = 'cold-inbox:later'
+    const session = Session.create(sid, [], { id: sid, version: SESSION_FORMAT_VERSION, isSeeded: false,
+      createdAt: Date.now(), agentPreset: ROUTER_PRESET })
+    session.append('turn/start', { turn: 1 })
+    session.append('user/message', { id: messageId(key(committed)), role: 'user',
+      content: [{ type: 'text', text: 'Already seen' }], source: { kind: 'dsh-superagent', form: 'relay' } }, { surfaceOp: 'append' })
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const h = harness = await createHarness({
+      persisted: new Map([[sid, [...session.snapshotEvents()]]]),
+      beforeOpen(stateDir) {
+        const store = new Store(join(stateDir, 'orchestrator.sqlite'))
+        try {
+          for (const [requestId, sequence] of [[later, 3], [committed, 1], [lost, 2]] as const) store.set(KV.sessions.queuedRelay(messageId(key(requestId))),
+            { requestId, sequence, payload: { sessionId: sid, text: requestId === lost ? 'Recover this' : 'Already seen' } })
+        } finally { store.close() }
+      },
+    })
+    await h.runtime.effects.idle('relay')
+    expect(h.agents.get(sid)?.steered.map(item => item.id)).toEqual([messageId(key(lost)), messageId(key(later))])
+    expect(h.runtime.store.get(KV.sessions.queuedRelay(messageId(key(committed))))).toBeUndefined()
+  })
+
+  it('routes an explicitly addressed cross-workspace note to its worker and the result to its originating Router', async () => {
+    const h = harness = await createHarness()
+    const a = await acceptIn(h, 'one'), b = await acceptIn(h, 'two')
+    await h.runTool(a.router.id, 'orchestrator_ticket_note', { ticket_id: b.id, text: 'Shared observation' })
+    await h.runtime.idle()
+    const notes = (id: string) => h.runtime.store.tickets.get(id)!.inputs.filter(input => input.kind === 'note')
+    expect(notes(b.id)).toContainEqual(expect.objectContaining({ text: 'Shared observation' }))
+    expect(notes(a.id)).toHaveLength(0)
+    await h.runTool(b.worker.id, 'orchestrator_report', { state: 'ready', summary: 'Addressed result' })
+    await h.runtime.idle()
+    expect(JSON.stringify(b.router.steered)).toContain('Addressed result')
+    expect(JSON.stringify(a.router.steered)).not.toContain('Addressed result')
+  })
+
+  it('only confirms a complete reply after the receipt cursor in the originating turn', async () => {
+    const h = harness = await createHarness()
+    const router = h.createChatSession('receipt-turn')
+    const message = { id: 'repeat', kind: 'reply' as const, channel: dshChannel(router.id), text: 'Repeated text' }
+    const s = router.session
+    s.append('turn/start', { turn: 1 })
+    say(s, 1, message.text)
+    s.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    s.append('turn/start', { turn: 2 })
+    router.status = 'running'
+    routerToolSession.run(router.id, () => h.runtime.outbox.send(message))
+    await h.ctx.sessions.flush(s)
+    await h.runtime.outbox.sent()
+    const receipt = h.runtime.store.receipts.get(message.id)!
+    expect(receipt).toMatchObject({ status: 'pending', router: { turn: 2, received: true } })
+    say(s, 2, message.text, true)
+    await h.ctx.sessions.flush(s)
+    expect(await verifyDshChannel(h.ctx, receipt)).toBe('received')
+    s.append('turn/end', { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+    s.append('turn/start', { turn: 3 })
+    say(s, 3, message.text)
+    await h.ctx.sessions.flush(s)
+    expect(await verifyDshChannel(h.ctx, receipt)).toBe('received')
+  })
+
+  it('holds an already queued recovery through a pause and publishes it once after resume', async () => {
+    const h = harness = await createHarness()
+    const router = h.createChatSession('paused-recovery')
+    const message = { id: 'pause', kind: 'reply' as const, channel: dshChannel(router.id), text: 'Result' }
+    h.runtime.outbox.send(message)
+    await h.runtime.outbox.sent()
+    const settings = h.runtime.store.settings()
+    h.runtime.store.saveSettings({ ...settings, paused: true })
+    const query = () => router.session.snapshotEvents().filter(event => event.type === 'assistant/message')
+    await h.submitMessage(router, router.inbox.nextTurn.shift()!)
+    expect(query()).toHaveLength(0)
+    expect(h.runtime.outbox.status(message.id)).toBe('pending')
+    h.runtime.store.saveSettings(settings)
+    router.status = 'idle'
+    h.runtime.store.db.exec("UPDATE effect SET due=0 WHERE kind='reply'")
+    await h.runtime.outbox.sent()
+    await h.submitMessage(router, router.inbox.nextTurn.shift()!)
+    expect(query()).toHaveLength(1)
+    expect(await verifyDshChannel(h.ctx, message)).toBe('sent')
+  })
+
+  it.each([false, true])('ignores a delayed gone response after withdrawal (replacement=%s)', async replace => {
+    const h = harness = await createHarness()
+    const router = h.createChatSession('withdraw-race')
+    const old = { id: 'same-id', kind: 'reply' as const, channel: dshChannel(router.id), text: 'Old question?' }
+    const hold = deferred<void>(), started = deferred<void>()
+    vi.spyOn(h.runtime.sources, 'send').mockImplementationOnce(async () => {
+      started.resolve()
+      await hold.promise
+      return 'gone'
+    })
+    h.runtime.outbox.send(old)
+    await started.promise
+    h.runtime.outbox.withdraw(old.id)
+    if (replace) h.runtime.outbox.send({ ...old, text: 'New question?' })
+    hold.resolve()
+    await h.runtime.outbox.sent()
+    expect(h.runtime.outbox.status(old.id)).toBe(replace ? 'pending' : undefined)
+    if (replace) expect(h.runtime.store.receipts.get(old.id)?.text).toBe('New question?')
+  })
+
   it('settles channel receipts via verifyDshChannel for live, persisted, archived, and deleted sessions', async () => {
     harness = await createHarness()
     const { ctx } = harness
-    harness.createChatSession('router-out')
+    const router = harness.createChatSession('router-out')
 
     const message = {
       id: 'out-1',
@@ -445,7 +1062,15 @@ describe('DSH Superagent Router Source', () => {
       kind: 'reply' as const,
       ticketId: 't-1',
     }
+    harness.runtime.outbox.send(message)
+    await harness.runtime.outbox.sent()
+    expect(harness.runtime.outbox.status(message.id)).toBe('pending')
+    const pending = router.inbox.nextTurn.shift()!
+    expect(pending.id).toContain(message.id)
+    await harness.submitMessage(router, pending)
     expect(await verifyDshChannel(ctx, message)).toBe('sent')
+    await harness.submitMessage(router, pending)
+    expect(router.session.snapshotEvents().filter(event => event.type === 'assistant/message')).toHaveLength(1)
 
     // Cold persisted session (not live in memory) also settles as 'sent'.
     harness.agents.delete('router-out')

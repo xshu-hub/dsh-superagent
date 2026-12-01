@@ -1,9 +1,10 @@
 /** Built-in DSH Router conversation source kind, session resolution helpers, and pre-step intake hook. */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { freezeMessage, type MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-workspace'
@@ -11,7 +12,7 @@ import { z } from 'zod'
 import { key, threadKey, type Candidate, type ChannelRef, type OutboundMessage, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { ticketOfSession } from '../executor/dsh.ts'
 import { AllowedSchema } from '../policy.ts'
-import type { Store } from '../app/store.ts'
+import type { Receipt, RouterReceipt, Store } from '../app/store.ts'
 import { health, type SourceContext, type ThreadDescription } from './host.ts'
 import type { SourceKind } from './kind.ts'
 
@@ -71,6 +72,7 @@ export function dshTrigger(input: {
     actor: { source: SOURCE, id: actorId },
     human: true,
     addressed: 'direct',
+    individuallyRouted: true,
     text: input.text,
     at: input.at,
     channel: dshChannel(input.sessionId),
@@ -123,23 +125,63 @@ export function isRouterSession(ctx: Context, session: Session): boolean {
   return ticketOfSession(session.id) === undefined && currentPreset(ctx, session) === ROUTER_PRESET
 }
 
-/**
- * Verifies that the target DSH Router Session still exists and is not archived so Outbox receipts settle accurately.
- * Because the Router LLM runs directly in `sessionId` and writes assistant replies in-turn, no duplicate synthetic turn is injected.
- */
-export async function verifyDshChannel(ctx: Context, message: OutboundMessage): Promise<'sent' | 'gone'> {
-  const sessionId = message.channel.address.sessionId as SessionId | undefined
-  if (!sessionId) return 'gone'
-  if (ctx.workspaceRegistry.archivedSessionIds?.includes(sessionId)) return 'gone'
-  if (ctx.sessions?.get(sessionId) || ctx.agents?.get(sessionId)) return 'sent'
+export const routerToolSession = new AsyncLocalStorage<string>()
+const RECOVERY_PREFIX = 'dsh-superagent:outbox:'
+const visibleId = (id: string) => 'sa-out-' + key(id)
+
+/** Bind an in-turn receipt to future assistant output in that specific turn. */
+export function routerReceipt(ctx: Context, message: OutboundMessage): RouterReceipt | undefined {
+  const id = routerSessionOfChannel(message.channel)
+  if (!id) return undefined
+  const session = ctx.agents.get(id as SessionId)?.session
+  const boundary = routerToolSession.getStore() === id && session?.snapshotEvents().findLast(event => event.type === 'turn/start' || event.type === 'turn/end')
+  return { from: session?.seq ?? 0, ...(boundary && boundary.type === 'turn/start' ? { turn: boundary.data.turn, received: true } : {}) }
+}
+
+function confirms(event: SessionEvent, message: OutboundMessage & { router?: RouterReceipt }): boolean {
+  if (event.type !== 'assistant/message' || event.data.interrupted) return false
+  if (event.data.message.id === visibleId(message.id)) return true
+  if (message.router?.turn !== event.data.turn || event.seq < message.router.from) return false
+  const text = event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('').trim()
+  const paragraphs = (value: string) => value.trim().replace(/\r\n/g, '\n').split(/\n[ \t]*\n/).map(part => part.trim()).join('\n\n')
+  return ('\n\n' + paragraphs(text) + '\n\n').includes('\n\n' + paragraphs(message.text) + '\n\n')
+}
+
+/** Confirm against flushed history. When the original turn failed to publish, request a dedicated recovery step. */
+export async function verifyDshChannel(ctx: Context, message: OutboundMessage & { router?: RouterReceipt }): Promise<'sent' | 'gone' | 'waiting' | 'received'> {
+  const id = routerSessionOfChannel(message.channel) as SessionId | undefined
+  if (!id) return 'gone'
+  await ctx.sessionPersistence.flush()
   try {
-    await using handle = await ctx.sessionPersistence.open(sessionId, 'read')
-    await handle.read(0, 1)
-    return 'sent'
+    await using handle = await ctx.sessionPersistence.open(id, 'read')
+    for (let offset = message.router?.from ?? 0; ; ) {
+      const { events } = await handle.read(offset, 256)
+      if (events.some(event => confirms(event, message))) return 'sent'
+      if (events.length < 256) break
+      offset += events.length
+    }
   } catch (error) {
     if (error instanceof SessionPersistenceNotFoundError || (error instanceof Error && error.name === 'SessionPersistenceNotFoundError')) return 'gone'
     throw error
   }
+  if (ctx.workspaceRegistry.archivedSessionIds?.includes(id)) return 'gone'
+  const resolved = await ctx.sessionController.resolveAgent(id)
+  if ('error' in resolved) {
+    if (resolved.error.code === 'session/not-found') return 'gone'
+    throw resolved.error
+  }
+  const agent = resolved.agent
+  if (!isRouterSession(ctx, agent.session) || ctx.workspaceRegistry.archivedSessionIds?.includes(id)) return 'waiting'
+  if (agent.status === 'idle' && !agent.session.snapshotEvents().some(event => confirms(event, message))) {
+    const inboxId = (RECOVERY_PREFIX + message.id) as MessageId
+    if (![...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(item => item.id === inboxId)) {
+      agent.followup(freezeMessage({ id: inboxId, role: 'user', content: [{ type: 'text', text: message.id }],
+        source: { kind: 'dsh-superagent', form: 'notice', summary: 'Pending Router reply' } }))
+    }
+    await ctx.sessionPersistence.flush()
+    return 'received'
+  }
+  return message.router?.received ? 'received' : 'waiting'
 }
 
 export const dshKind: SourceKind<DshConfig> = {
@@ -208,12 +250,17 @@ export function createDshKind(ctx: Context): SourceKind<DshConfig> {
 }
 
 export interface RouterIntakeDeps {
+  retryClaimed(agent: Agent, messages: readonly UserMessage[]): void
+  admitRelay(agent: Agent, message: UserMessage): boolean
+  receipt(id: string): Receipt | undefined
   readonly source: SourceContext
   decorate(agent: Agent): void
   quietly<T>(run: () => T): T
   receive(trigger: Trigger): ReceiveResult
   evaluateDue(): void
   candidate(triggerId: string): Candidate | undefined
+  pendingExplicit(trigger: Trigger): boolean
+  holdInline(evalId: string): () => void
   candidateDelivered(evalId: string): void
   cancelAssessment(evalId: string): void
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
@@ -231,10 +278,41 @@ export function installDshRouterIntake(ctx: Context, deps: RouterIntakeDeps): ()
   const disposers: (() => void)[] = []
   disposers.push(ctx.on('agent/pre-step', async (packet, next) => {
     const { agent, signal } = packet
-    if (!isRouterSession(ctx, agent.session)) return next()
-    deps.decorate(agent)
-    const entered = await next()
-    if (entered.kind !== 'enter') return entered
+    const activeRouter = () => isRouterSession(ctx, agent.session) && !ctx.workspaceRegistry?.archivedSessionIds?.includes(agent.id)
+    const routed = activeRouter()
+    if (routed) deps.decorate(agent)
+    const recovery = (item: UserMessage) => item.source.kind === 'dsh-superagent' && item.id.startsWith(RECOVERY_PREFIX)
+    if (!routed && !packet.messages.some(item => item.source.kind === 'dsh-superagent')) return next()
+    const admitted = await next()
+    if (admitted.kind !== 'enter' || signal.aborted) {
+      deps.retryClaimed(agent, packet.messages)
+      return { kind: 'reject' }
+    }
+    const admittedIds = new Set(admitted.messages.map(message => message.id))
+    deps.retryClaimed(agent, packet.messages.filter(message => !admittedIds.has(message.id)))
+    const messages = admitted.messages.filter(item => !recovery(item) && deps.admitRelay(agent, item))
+    if (messages.length === 0 && admitted.messages.some(recovery)) {
+      // A mixed step belongs to its ordinary inputs. The durable Outbox retries its own step after idle.
+      if (!signal.aborted && isRouterSession(ctx, agent.session) && !ctx.workspaceRegistry.archivedSessionIds?.includes(agent.id)) {
+        let step = packet.step
+        for (const item of admitted.messages) {
+          const receipt = deps.receipt(item.id.slice(RECOVERY_PREFIX.length))
+          if (receipt?.status !== 'pending' || routerSessionOfChannel(receipt.channel) !== agent.id
+              || agent.session.snapshotEvents().some(event => confirms(event, receipt))) continue
+          const turn = packet.turn, text = receipt.text
+          agent.session.append('step/start', { turn, step })
+          agent.session.append('assistant/message', { turn, step, message: { id: visibleId(receipt.id) as MessageId,
+            role: 'assistant', content: [{ type: 'text', text }], source: { kind: 'model', provider: 'dsh-superagent', model: 'channel' } },
+            stream: [{ type: 'text-chunks', time0: Date.now(), index: 0, dt: [0], texts: [text] }] }, { surfaceOp: 'append' })
+          agent.session.append('step/end', { turn, step })
+          step++
+        }
+      }
+      return { kind: 'reject' }
+    }
+    if (!messages.length && admitted.messages.length) return { kind: 'reject' }
+    const entered = messages.length === admitted.messages.length ? admitted : { ...admitted, messages }
+    if (!activeRouter()) return entered
     if (signal.aborted) return { kind: 'reject' }
 
     const session = agent.session
@@ -262,14 +340,37 @@ export function installDshRouterIntake(ctx: Context, deps: RouterIntakeDeps): ()
       touched = true
       const candidate = deps.candidate(trigger.id)
       if (candidate) {
-        const card = JSON.stringify({ kind: 'candidate', ...await deps.candidateCard(candidate) })
-        deps.candidateDelivered(candidate.evalId)
-        deps.cancelAssessment(candidate.evalId)
+        const release = deps.holdInline(candidate.evalId)
+        try {
+          const card = JSON.stringify({ kind: 'candidate', ...await deps.candidateCard(candidate) })
+          if (!activeRouter() || signal.aborted) {
+            deps.requestPass()
+            if (signal.aborted) {
+              deps.retryClaimed(agent, entered.messages)
+              return { kind: 'reject' }
+            }
+            const remaining = entered.messages.filter(item => deps.admitRelay(agent, item))
+            return remaining.length ? { ...entered, messages: remaining } : { kind: 'reject' }
+          }
+          deps.candidateDelivered(candidate.evalId)
+          deps.cancelAssessment(candidate.evalId)
+          extra.push(freezeMessage({
+            id: deps.promptedId(`candidate:${candidate.evalId}`),
+            role: 'user',
+            content: [{ type: 'text', text: card }],
+            source: { kind: 'dsh-superagent', form: 'notice', summary: `Candidate ${trigger.id.slice(0, 8)}` },
+          }))
+        } finally { release() }
+        continue
+      }
+      if (deps.pendingExplicit(trigger)) {
+        // A previous message can still hold the thread's Eval. Name this distinct input so a Router
+        // receiving several user messages in one step can route each with the correct trigger ID.
         extra.push(freezeMessage({
-          id: deps.promptedId(`candidate:${candidate.evalId}`),
-          role: 'user',
-          content: [{ type: 'text', text: card }],
-          source: { kind: 'dsh-superagent', form: 'notice', summary: `Candidate ${trigger.id.slice(0, 8)}` },
+          id: deps.promptedId(`pending:${trigger.id}`), role: 'user',
+          content: [{ type: 'text', text: JSON.stringify({ kind: 'queued_candidate', trigger_id: trigger.id, text: trigger.text,
+            source_workspace_id: trigger.meta.workspaceId }) }],
+          source: { kind: 'dsh-superagent', form: 'notice', summary: 'Queued Router candidate' },
         }))
         continue
       }

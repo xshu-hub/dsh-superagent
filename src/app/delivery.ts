@@ -64,7 +64,7 @@ export class AgentDelivery {
   }
   /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
   async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, signal: AbortSignal, authorize?: () => void,
-    accepted?: () => void): Promise<void> {
+    accepted?: () => void): Promise<boolean> {
     signal.throwIfAborted()
     const seen = await this.history(agent)
     signal.throwIfAborted()
@@ -81,6 +81,8 @@ export class AgentDelivery {
       else agent.followup(message)
     }
     accepted?.()
+    const recorded = seen.ids.has(id)
     await this.ctx.sessionPersistence.flush()
+    return recorded
   }
 }

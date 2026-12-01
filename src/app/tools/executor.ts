@@ -5,7 +5,7 @@ import { IM_WORDS } from '../../infra/text.ts'
 import { routerSessionOfTicket } from '../../sources/dsh.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
-import { reportRelay, threadFollowedNotice } from '../notices.ts'
+import { reportRef, reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
@@ -14,7 +14,7 @@ export interface ExecutorToolsHost {
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
-  sendReplies(): Promise<void>
+  sendReplies(id: string): Promise<void>
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
@@ -31,7 +31,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       }).strict(),
       execute: async args => {
         const reply = host.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: args.trigger_id, text: args.text })
-        if (reply.status !== 'sent') await host.sendReplies()
+        if (reply.status !== 'sent') await host.sendReplies(reply.id)
         return { trigger_id: args.trigger_id, acknowledgement: host.store.replyStatus(reply.id)!, reused: reply.reused }
       },
     }),
@@ -92,7 +92,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const relay = reportRelay(updated, report)
           if (relay) {
             const target = routerSessionOfTicket(host.store, updated, report.askedBy ?? report.answers)
-            host.sessions.relay(target, relay.id, relay.text)
+            host.sessions.relay(target, relay.id, relay.text, report.answers || report.question ? undefined : reportRef(updated))
           }
           const notification = relay ? 'orchestrator' : 'internal_only'
           return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }

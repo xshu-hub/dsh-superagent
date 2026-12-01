@@ -25,7 +25,7 @@ import { MasterAssessor } from './assessment.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/tickets.ts'
 import { TextCache } from './cache.ts'
-import { Effects } from './effects.ts'
+import { Later, Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
@@ -35,7 +35,7 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
-import { createDshKind, installDshRouterIntake, routerSessionOfThread, routerSessionOfTicket, routerSessionOfTrigger, SOURCE } from '../sources/dsh.ts'
+import { createDshKind, dshThreadKey, installDshRouterIntake, routerReceipt, routerSessionOfThread, routerSessionOfTicket, routerSessionOfTrigger, SOURCE } from '../sources/dsh.ts'
 import { health, sourceContext, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -56,6 +56,8 @@ function targetSessionForEvent(store: Store, event: DomainEvent): string | undef
   }
   return undefined
 }
+
+export const STATE_LOCK_STALE_MS = 30_000
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -86,15 +88,17 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /** Non-zero while a Router tool or pre-step intake is executing an Engine command, suppressing duplicate self-triggered notices. */
   private quiet = 0
-  constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
-    super(ctx, 'orchestrator')
-    const runtime = this
+  readonly machine: Machine
+  constructor(ctx: Context, machine: Machine, restart: () => void) {
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
-    const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
-    this.releaseLock = async () => { release() }
+    const release = lockSync(machine.stateDir, { stale: STATE_LOCK_STALE_MS, onCompromised: compromised })
     let opened: Store | undefined
     try {
+      super(ctx, 'orchestrator')
+      this.machine = machine
+      const runtime = this
+      this.releaseLock = async () => { release() }
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       this.ensureDefaultPolicy()
@@ -106,7 +110,10 @@ export class Runtime extends Service implements SourceHost {
       const board = this.board
       const effects = this.effects = new Effects(store, board)
       const sources = this.sources = new SourceRegistry(() => store.settings(), board)
-      const links: LinkHost = { store, sources }
+      const links: LinkHost = { store, sources, workspaces: () => {
+        const directories = new Set(store.tickets.list().map(ticket => ticket.execution?.directory))
+        return (ctx.workspaceRegistry?.list() ?? []).filter(ws => !directories.has(ws.path)).map(({ id, path, title }) => ({ id, path, title }))
+      } }
       const link = (trigger: Trigger) => sourceLink(links, trigger)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), context: ctx, sourceLink: link,
@@ -118,16 +125,20 @@ export class Runtime extends Service implements SourceHost {
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+      const inlineAssessments = new Set<string>()
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (candidate, id, text) => {
+          if (inlineAssessments.has(candidate.evalId)) throw new Later('Router is receiving this candidate inline')
+          const active = this.engine.candidate(candidate.triggers[0]!.id)
+          if (active?.evalId !== candidate.evalId || active.thread.evaluating?.delivered) return Promise.resolve(true)
           const target = routerSessionOfTrigger(store, candidate.triggers[0]?.id)
             ?? routerSessionOfThread(candidate.thread.key)
             ?? routerSessionOfTrigger(store, store.read.firstTrigger(candidate.thread.key)?.id)
           return sessions.deliverIfPresent(target, id, text, 'steer')
         },
         candidateCard: candidate => candidateCard(links, candidate) })
-      const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
+      const outbox = this.outbox = new Outbox({ routerReceipt: message => routerReceipt(ctx, message), store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
@@ -147,19 +158,36 @@ export class Runtime extends Service implements SourceHost {
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, receive: trigger => passes.receive(trigger) }
       this.toolHost = { context: ctx, engine, store, sessions, assessor, resources,
-        requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
+        requestPass: () => { passes.request() }, sendReplies: id => outbox.sent(id),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       // Register built-in DSH Router conversation source and pre-step intake.
       const dsh = createDshKind(ctx)
       this.disposers.push(sources.register(dsh))
       this.ready = this.initialize()
       this.disposers.push(installDshRouterIntake(ctx, {
+        retryClaimed: (agent, messages) => sessions.retryClaimed(agent, messages),
+        admitRelay: (agent, message) => sessions.admitRelay(agent, message),
+        receipt: id => {
+          const receipt = store.receipts.get(id)
+          return receipt && !this.closing() && !this.paused() && sources.channelAllowed(receipt.channel) ? receipt : undefined
+        },
         source: sourceContext(this, dsh),
         decorate: agent => { sessions.decorate(agent, 'orchestrator') },
         quietly: run => this.toolHost.quietly(run),
         receive: trigger => engine.receive(trigger),
         evaluateDue,
         candidate: triggerId => engine.candidate(triggerId),
+        pendingExplicit: trigger => {
+          if (this.paused() || !trigger.individuallyRouted) return false
+          const thread = store.threads.get(dshThreadKey(String(trigger.meta.sessionId)))
+          if (!thread?.pending.includes(trigger.id)) return false
+          const gate = policy().gate(trigger, thread, thread.subscriptions.flatMap(id => store.tickets.get(id) ?? []))
+          return gate.admissible && gate.strength === 'explicit'
+        },
+        holdInline: evalId => {
+          inlineAssessments.add(evalId)
+          return () => { inlineAssessments.delete(evalId) }
+        },
         candidateDelivered: evalId => { engine.candidateDelivered(evalId) },
         cancelAssessment: evalId => { effects.cancel('assessment', evalId) },
         candidateCard: candidate => candidateCard(links, candidate),

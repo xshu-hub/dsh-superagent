@@ -28,6 +28,8 @@ export interface Trigger {
   actor: ActorRef
   /** Source-declared: the event was written by a person rather than a bot, CI, or this agent. */
   human: boolean
+  /** A shared conversation delegates each new human message to its router before any worker receives it. */
+  individuallyRouted?: true
   /** Source-declared: the sender addressed the agent, by mentioning it or in a direct message to it. */
   addressed?: 'mention' | 'direct'
   at: string
@@ -41,6 +43,7 @@ export interface Trigger {
 /** Where a trigger went after intake; it grants nothing, but decides who decides a person's follow-up (see `followupOwners`). */
 export interface TriggerDisposition {
   /** Rejected by the source scope filter before entering the domain, for the Source's reason. */
+  routedTo?: { kind: 'accept' | 'stop' | 'attach'; ticketId: string }
   filtered?: Reason
   evalId?: string
   decisionId?: string
@@ -222,6 +225,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
+  interruptedTurn?: number
   report?: { state: ReportState; summary: string; at: string }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
@@ -312,7 +316,15 @@ export interface Ticket {
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
-export interface Execution { name: string; directory: string; assignment: string }
+export interface Execution {
+  name: string
+  directory: string
+  assignment: string
+  target?: { id: string; path: string }
+  /** Only newly accepted tickets opt into workspace detection; historical directories keep their existing semantics. */
+  preparation?: 'detect' | 'directory' | 'custom' | 'forge'
+  worktree?: { repositoryRoot: string; baseCommit: string; branch: string; path?: string }
+}
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended

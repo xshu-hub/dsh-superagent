@@ -24,7 +24,7 @@ export interface MainToolsHost {
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
   requestPass(): void
-  sendReplies(): Promise<void>
+  sendReplies(id: string): Promise<void>
   quietly<T>(run: () => T): T
 }
 
@@ -41,8 +41,9 @@ const RouteItemSchema = z.object({
   trigger_id: z.string().describe('The candidate card\'s trigger_id; deciding it decides its batch.'),
   ticket_id: z.string().nullish().describe('attach and stop: the ticket.'),
   title: z.string().nullish().describe('accept: a short label of at most 200 characters describing the original request; no added requirements or implementation advice.'),
+  workspace_id: z.string().nullish().describe('accept: registered target project ID from the candidate card; omit to use the source workspace.'),
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
-  acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. Tool calls record receipts only; also state this brief confirmation directly in your assistant reply to the user. No generic I will handle it.`),
+  acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. Tool calls record receipts only; include its exact text as a separate paragraph in your assistant reply to the user. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
 }).strict()
@@ -52,6 +53,7 @@ type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id'>
 const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: readonly Kind[] }> = {
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
   title: { check: z.string().max(200), reads: ['accept'], needs: ['accept'] },
+  workspace_id: { check: z.string().min(1), reads: ['accept'], needs: [] },
   worktree_name: { check: WorktreeNameSchema, reads: ['accept'], needs: ['accept'] },
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
@@ -80,7 +82,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
+        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...(item.workspace_id ? { workspaceId: item.workspace_id } : {}), ...note })
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
       if (decision.id === before) {
         return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
@@ -102,7 +104,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   }
 }
 
-function routeTool(host: MainToolsHost): Tool {
+function routeTool(host: MainToolsHost, agent: Agent): Tool {
   return tool({
     name: 'orchestrator_route',
     description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
@@ -114,6 +116,8 @@ function routeTool(host: MainToolsHost): Tool {
         const problem = invalid(item)
         if (problem) return { ...head, refused: problem }
         try {
+          const trigger = host.store.triggers.get(item.trigger_id)
+          if (trigger?.individuallyRouted && trigger.meta.sessionId !== agent.id) return { ...head, refused: 'This message belongs to another Router conversation.' }
           const result = route(host, item, decided)
           if ('refused' in result) return { ...head, ...result }
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
@@ -138,7 +142,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   return [
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id)),
-    routeTool(host),
+    routeTool(host, agent),
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
@@ -202,7 +206,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_reply',
-      description: `Record an answer to a human question, a ready result, or attention requiring human action, as the replies section says, and state that concise message directly in your assistant reply to the user; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. Reply limit: ${IM_WORDS} words.`,
+      description: `Record an answer to a human question, a ready result, or attention requiring human action, as the replies section says, and include its exact text as a separate paragraph in your assistant reply to the user; the gate refuses anything else, such as progress. purpose=result needs a ticket in person/review after a ready report, a completed or merged one, or a dropped one whose matched rule asks for a closing message. Reply limit: ${IM_WORDS} words.`,
       schema: z.object({
         trigger_id: z.string().optional().describe('The original human question, for an answer only.'),
         ticket_id: z.string().optional(),
@@ -213,7 +217,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async args => {
         const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
           ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
-        await host.sendReplies()
+        await host.sendReplies(reply.id)
         return { status: host.store.replyStatus(reply.id) ?? reply.status }
       },
     }),

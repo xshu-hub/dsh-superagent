@@ -4,9 +4,13 @@ import { apply } from '../src/index.ts'
 
 // Stub Runtime to capture the resolved Machine settings and restart callback.
 const runtimes = vi.hoisted(() => [] as { machine: Machine; restart: () => void }[])
-vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
+const failures = vi.hoisted(() => [] as Error[])
+vi.mock('../src/app/runtime.ts', () => ({ STATE_LOCK_STALE_MS: 30_000, Runtime: class {
   ready = Promise.resolve()
-  constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void) { runtimes.push(this) }
+  constructor(_ctx: unknown, readonly machine: Machine, readonly restart: () => void) {
+    if (failures.length) throw failures.shift()
+    runtimes.push(this)
+  }
   configured() { return true }
   async stop() {}
 } }))
@@ -52,4 +56,14 @@ it('asks DSH to read its settings entry again once a restart it started finished
   expect(describe).not.toHaveBeenCalled()
   finish()
   await vi.waitFor(() => { expect(describe).toHaveBeenCalledTimes(1) })
+})
+
+it('retries a fresh lock left by a crashed host and propagates other startup failures', async () => {
+  const { ctx } = context()
+  const config = Config({ stateDir: '/srv/state' })
+  failures.push(Object.assign(new Error('Locked'), { code: 'ELOCKED' }))
+  await apply(ctx as never, config)
+  expect(ctx.logger.info).toHaveBeenCalledOnce()
+  failures.push(Object.assign(new Error('Read-only state directory'), { code: 'EACCES' }))
+  await expect(apply(ctx as never, config)).rejects.toThrow('Read-only state directory')
 })

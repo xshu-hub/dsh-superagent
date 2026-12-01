@@ -2,11 +2,12 @@
 import type { Candidate, Ticket, Trigger } from '../core/index.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { triggerMessage } from '../executor/dsh.ts'
-import { relatedTickets, ticketCard, triggerCard } from './cards.ts'
+import { relatedTickets, ticketCard, ticketsByNumber, triggerCard } from './cards.ts'
 import type { Store } from './store.ts'
 
 export interface LinkHost {
   readonly store: Pick<Store, 'settings' | 'triggers' | 'threads' | 'tickets'>
+  workspaces?(): readonly { id: string; path: string; title: string }[]
   readonly sources: Pick<SourceRegistry, 'repliesTo' | 'find'>
 }
 
@@ -33,11 +34,16 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
   const primary = candidate.triggers.at(-1)!
   const settings = host.store.settings()
   const delivered = host.store.triggers.disposition(primary.id)?.fanout ?? []
+  const boardRefs = primary.individuallyRouted ? [...primary.text.matchAll(/\bSA-(\d+)\b/gi)] : []
+  const ordered = boardRefs.length ? ticketsByNumber(host.store.tickets.list()) : []
+  const named = boardRefs.slice(0, 12).map(([ref, n]) => ({ ref, ticket_id: ordered[Number(n) - 1]?.id ?? null }))
   const referenced = referencedTickets(host, primary, candidate.tickets)
   const handedBack = candidate.triggers.flatMap(trigger => (host.store.triggers.disposition(trigger.id)?.handbacks ?? [])
     .map(item => ({ trigger_id: trigger.id, ticket_id: item.ticketId, reason: item.reason })))
   const others = candidate.triggers.filter(trigger => trigger.id !== primary.id)
   return { ...triggerMessage(primary, await sourceLink(host, primary), undefined, repliedTo(host, primary)), strength: candidate.strength,
+    ...(primary.individuallyRouted ? { source_workspace_id: primary.meta.workspaceId, workspaces: host.workspaces?.() ?? [] } : {}),
+    ...(named.length ? { named_tickets: named } : {}),
     mode: settings.eval.mode, ...others.length ? { batch: others.map(trigger => triggerCard(trigger)) } : {},
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),

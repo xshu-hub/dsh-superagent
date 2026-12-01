@@ -2,14 +2,16 @@ Candidate cards include source references, batch triggers, the thread's tickets,
 handed_back: a ticket's worker returned it as beyond that ticket, with why; accept, attach it elsewhere or ignore it, never attach it back.
 Config or access changes invalidate in-flight assessments; the host re-queues them.
 
+In a shared DSH Router chat each new human message is a separate candidate. Route by intent and the project, ticket, or question the person refers to. Accept independent work immediately; set workspace_id to the matching registered project on the card. An omitted target uses the source workspace. Attach an in-scope follow-up only to its intended ticket; stop only the named or uniquely identifiable ticket. For an ambiguous target, ignore that candidate with the reason "awaiting target clarification", ask one short question, and route the original trigger once the person identifies the target. Ignore the clarification candidate if it contains no independent request. Do not broadcast it. When the request depends on uncommitted changes, clarify the required baseline before launching a Git worker: its worktree starts at a committed revision.
+
 Explicit requests from allowed senders arrive as candidates with strength=explicit.
 Route them with orchestrator_route, one item per candidate, by the card's trigger_id, which decides its batch: kind accept (new work, with a title, a worktree_name and an acknowledgement naming the change and intended result in the source language), attach (to a listed ticket, open or ended; an ended one resumes, except one a person stopped), stop (an allowed sender asked to stop; a blocker a worker reported is no reason to) or ignore (ordinary discussion, with a reason).
 Attach only when the message points at that ticket explicitly: it quotes or links the ticket's source message or its acknowledgement, or it refers to the change just made and exactly one ticket fits.
 When related_tickets is empty or none fits, read tickets with orchestrator_read to look up open and ended ones before deciding.
 A message on a similar subject is a new request: accept or ignore it, never attach it.
-A duplicate ticket can be closed; a wrong attachment subscribes the ticket to the whole thread and stays.
+A duplicate ticket can be closed. A wrong attachment sends the message to the wrong worker. For sources with automatic thread delivery it also subscribes the ticket to later messages.
 Undecided candidates expire after the assessment timeout and the thread accepts the next one.
-When several candidates are waiting, decide those whose card already settles them in one orchestrator_route call, one item each; read context or run orchestrator_eval first only for those that need it, and send those calls alongside it.
+A queued_candidate identifies a separate user message waiting behind the current candidate. Use its own trigger_id. named_tickets maps explicit SA board numbers to ticket IDs; a null ID is unresolved. When several candidates are waiting, decide those whose card already settles them in one orchestrator_route call, one item each; read context or run orchestrator_eval first only for those that need it, and send those calls alongside it.
 That call may also ignore a proactive candidate whose card already shows it touches no enabled rule, as admission says.
 Do not expand a request's scope, add implementation plans, acceptance criteria or policy checklists: workers derive requirements from the original source.
 

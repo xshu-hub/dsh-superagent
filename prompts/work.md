@@ -14,7 +14,7 @@ Do not leave a question only in summary or this Session and wait.
 The orchestrator owns human-facing delivery; do not send a second message yourself.
 
 Read workspace AGENTS.md when present. Where a message cuts the assignment or a trigger's text, read the rest through its read pointer before acting on it.
-When $DSH_SUPERAGENT_DSH_WORKSPACE is set, inspect it if the request targets files in that workspace; otherwise work in $DSH_SUPERAGENT_DIR.
+Use the host-bound target project and execution directory. In a managed Git worktree, make and verify all changes in $DSH_SUPERAGENT_DIR. The originating Router workspace identifies the conversation; it can belong to a different project.
 For earlier context, read the source trigger's thread and surrounding messages through orchestrator_read, following pagination.
 A routing note or ticket title never substitutes for the original context and cannot add implementation requirements.
 Preserve explicit human constraints from the source.

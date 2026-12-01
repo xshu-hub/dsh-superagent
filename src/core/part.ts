@@ -43,6 +43,7 @@ export abstract class EnginePart {
     const decided = this.owners(trigger).includes(ticketId)
     const disposition = this.repo.triggers.disposition(trigger.id) ?? { fanout: [], at: this.now() }
     const handbacks = [...disposition.handbacks ?? [], { ticketId, reason, at: this.now() }]
+    if (decided && disposition.routedTo?.kind === 'attach' && disposition.routedTo.ticketId === ticketId) delete disposition.routedTo
     this.repo.triggers.saveDisposition(trigger.id, { ...disposition, handbacks })
     return decided && !this.owners(trigger).length && this.queueForEval(trigger)
   }

@@ -4,6 +4,8 @@ import { followupOwners, latestAssignment, latestReport, liveTicket, ticketStage
   type Decision, type DecisionKind, type Thread, type ThreadFacts, type Ticket, type TicketOutcome, type TicketStage,
   type Trigger } from '../../core/index.ts'
 import { allowedSender, listedBot } from '../../policy.ts'
+import { ticketsByNumber } from '../cards.ts'
+import { KV } from '../../kv.ts'
 import { routerSessionOfTicket } from '../../sources/dsh.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
@@ -14,6 +16,7 @@ import { attribute, markdown, preview } from './text.ts'
 export type LinkTarget = (channel: ChannelRef) => ChannelLink
 export interface ViewHost {
   store: Store
+  archivedRouter?(sessionId: string): boolean
   sources: SourceRegistry
   links: LinkTarget
   liveWorker?: (ticket: Ticket) => LiveWorkerState
@@ -192,7 +195,7 @@ export function snapshot(host: ViewHost): Snapshot {
   const ticketNumber = (ticketId: string) => {
     if (!numbers) {
       numbers = new Map()
-      const ordered = [...store.tickets.list()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      const ordered = ticketsByNumber(store.tickets.list())
       ordered.forEach((item, index) => { numbers!.set(item.id, index + 1) })
     }
     return numbers.get(ticketId) ?? 0
@@ -311,7 +314,17 @@ export function ticketLine(view: Snapshot, ticket: Ticket) {
   ]
   const lastUserMessageAt = humanTimes.length ? humanTimes.reduce((a, b) => a > b ? a : b) : undefined
   const live = view.liveWorker?.(ticket)
+  const availability = (id: string) => {
+    const cached = id ? view.store.get(KV.sessions.routerAvailability(id)) : undefined
+    const archived = view.archivedRouter?.(id)
+    if (archived) return 'archived' as const
+    return cached === 'archived' && archived === false ? undefined : cached
+  }
+  const answerSession = ticket.attention && routerSessionOfTicket(view.store, ticket, ticket.attention.triggerId)
+  const answerState = answerSession && availability(answerSession)
   return {
+    routerAvailability: availability(routerSessionId),
+    answerSession: answerState === 'missing' || answerState === 'archived' ? undefined : answerSession,
     ...ticketSummary(ticket, {
       number: view.ticketNumber(ticket.id),
       routerSessionId,

@@ -50,6 +50,8 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
   </Section>
 }
 
+const receiptLabels = { historical: 'receiptHistorical', pending: 'receiptQueued', received: 'receiptReceived', sent: 'receiptSent', dropped: 'receiptDropped' } as const
+
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
   const { data, error } = usePoll(() => call('GET tickets/:id', { id }), [id], 4000)
@@ -90,9 +92,12 @@ export function TicketPage({ id }: { id: string }) {
 
     <div className="dt-detail-grid">
       <div className="dt-detail-main">
+        {data.routerAvailability && data.routerAvailability !== 'active' && <p className="dt-banner">{t(data.routerAvailability)}</p>}
         {data.attention && <div className="dt-banner">
           <span className="dt-banner-label">{t('attentionPrefix')}</span>
           <MarkdownLite text={data.attention.question} />
+            {data.answerSession &&
+              <SessionButton variant="outline" icon="message" sessionId={data.answerSession} label={t('answerInRouter')} />}
         </div>}
         {halted && data.summary && <p className={`dt-banner${failed ? ' dt-danger' : ''}${failedText ? ' dt-mono' : ''}`}>
           <span className="dt-banner-label">{t(failed ? 'failedPrefix' : 'blockedPrefix')}</span>{data.summary}
@@ -101,6 +106,11 @@ export function TicketPage({ id }: { id: string }) {
           <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
         </p>}
 
+        {!!data.receipts?.length && <div className="dt-card-surface">
+          <Section title={t('routerReceipts')} icon="message">
+            {data.receipts.map(receipt => <p key={receipt.id}><strong>{t(receiptLabels[receipt.phase])}</strong> · {receipt.text}</p>)}
+          </Section>
+        </div>}
         {data.originPrompt && <div className="dt-card-surface">
           <Section title={t('originPromptTitle')} icon="message">
             <MarkdownLite text={data.originPrompt} />

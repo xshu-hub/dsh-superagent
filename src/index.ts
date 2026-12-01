@@ -2,11 +2,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import { join } from 'node:path'
-import { Runtime } from './app/runtime.ts'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Runtime, STATE_LOCK_STALE_MS } from './app/runtime.ts'
 import { Config, machineOf, type DeploymentConfig } from './deployment.ts'
 
 export const name = 'dsh-superagent'
-export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
+export const inject = ['agents', 'sessionController', 'sessionPersistence', 'sessionProjections', 'workingDirectory', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
 export { Config }
 export async function apply(ctx: Context, config: DeploymentConfig): Promise<void> {
   const profileDir = (ctx.get('profileContext') as { dir?: string } | undefined)?.dir
@@ -20,7 +21,19 @@ export async function apply(ctx: Context, config: DeploymentConfig): Promise<voi
   const restart = (): void => {
     ctx.fiber.restart().then(() => { ctx.get('settings')?.describe() }).catch((error: unknown) => { ctx.logger.error('dsh-superagent restart failed: %s', String(error)) })
   }
-  const runtime = new Runtime(ctx, machine, restart)
+  const startup = new AbortController()
+  ctx.effect(() => () => startup.abort())
+  // The previous process can leave a fresh lock after a crash. Let the owner heartbeat expire before failing startup.
+  const deadline = Date.now() + STATE_LOCK_STALE_MS + 2000
+  let runtime: Runtime
+  for (;;) {
+    startup.signal.throwIfAborted()
+    try { runtime = new Runtime(ctx, machine, restart); break }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ELOCKED' || Date.now() >= deadline) throw error
+      await delay(1000, undefined, { signal: startup.signal })
+    }
+  }
   ctx.effect(() => async () => { await runtime.stop() })
   await runtime.ready
   ctx.logger.info(runtime.configured() ? 'dsh-superagent ready; the Superagent sidebar entry opens the management panel' : `dsh-superagent is waiting for setup: ${runtime.setupProblem?.detail ?? ''}`)

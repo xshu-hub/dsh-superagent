@@ -25,6 +25,8 @@ Executor Sessions run commands without approval as the operator's OS user. Their
 
 User-facing Router conversations use the `Superagent Router` (`dsh-superagent-router`) preset, with 5-second shell and job-wait limits and the routing toolset. Multiple Router conversations may exist simultaneously; each Ticket remembers the Router conversation (`routerSessionId`) that created it so worker questions, reports and follow-up notices return to that exact conversation. Worker subagents use DeepSeek Harness's `standard` preset with the worker's tool restrictions.
 
+New DSH tickets bind the selected registered project independently of their source conversation. In a Git project the executor pins the local base commit and provisions a Worker-owned checkout with the optional **Change requests & worktrees** bundle before delivering work. Enable the bundle in the DSH profile for these tickets. Uncommitted source changes are not copied. Existing ticket directories, configured prepare commands, and non-Git project tasks retain their directory-based workflow. Inspect the Worker Session for the native Forge review panel.
+
 ### Background work
 
 When a turn ends with shell jobs or subagents still running, the Ticket stays `working` (`background_running`) without reporting `waiting` prematurely. Once all background work settles, the Executor reports `waiting`. Background work has at most 30 minutes per turn before shell jobs are killed and reported.

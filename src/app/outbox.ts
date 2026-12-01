@@ -4,13 +4,14 @@ import type { Commands } from '../infra/commands.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { FAILURES_BEFORE_ERROR, Later, type Effects } from './effects.ts'
-import type { Store } from './store.ts'
+import type { RouterReceipt, Store } from './store.ts'
 
 export interface OutboxHost {
   readonly store: Pick<Store, 'atomic' | 'receipts'>
-  readonly effects: Pick<Effects, 'enqueue' | 'cancel' | 'handle' | 'idle'>
+  readonly effects: Pick<Effects, 'enqueue' | 'cancel' | 'handle' | 'idle' | 'sequence'>
   readonly sources: Pick<SourceRegistry, 'instance' | 'channelAllowed' | 'send'>
   readonly commands: Commands
+  routerReceipt?(message: OutboundMessage): RouterReceipt | undefined
   paused(): boolean
 }
 
@@ -21,21 +22,26 @@ export interface OutboxHost {
  */
 export class Outbox implements OutboxPort {
   constructor(private readonly host: OutboxHost) {
-    host.effects.handle('reply', (_payload, id) => this.deliver(id), { limit: () => host.paused() ? 0 : 1, retry: [5000, 300_000] })
+    host.effects.handle('reply', (_payload, id) => this.deliver(id), { ordered: 'channel', limit: () => host.paused() ? 0 : Infinity, retry: [5000, 300_000] })
   }
   /** Record a message receipt and enqueue its delivery effect atomically; duplicate message IDs are ignored. */
   send(message: OutboundMessage): void {
     // Validate reply length here; acknowledgements are already validated when decided.
     if (message.kind === 'reply') checkedImText(message.text)
     const { store, effects } = this.host
-    store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
+    store.atomic(() => { if (store.receipts.add(message, this.host.routerReceipt?.(message))) effects.enqueue('reply', message.id, {}) })
   }
   status(id: string): ReplyStatus | undefined { return this.host.store.receipts.get(id)?.status }
   withdraw(id: string): void {
     const { store, effects } = this.host
     store.atomic(() => { if (store.receipts.withdraw(id)) effects.cancel('reply', id) })
   }
-  sent(): Promise<void> { return this.host.effects.idle('reply') }
+  sent(id?: string): Promise<void> {
+    if (id === undefined) return this.host.effects.idle('reply')
+    const receipt = this.host.store.receipts.get(id)
+    return receipt?.status === 'pending'
+      ? this.host.effects.idle('reply', JSON.stringify([receipt.channel.source, receipt.channel.thread])) : Promise.resolve()
+  }
   private async deliver(id: string): Promise<void> {
     const { store, sources, commands } = this.host
     const receipt = store.receipts.get(id)
@@ -45,8 +51,13 @@ export class Outbox implements OutboxPort {
     if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
     if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
     // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
+    const sequence = this.host.effects.sequence('reply', id)
     const result = await sources.send(receipt, commands)
-    if (result === 'waiting') throw new Later('The Source is not installed')
+    const current = this.host.effects.sequence('reply', id)
+    // A withdrawal can race the source. Retain proof of an actual send only if no replacement owns the ID.
+    if (current !== sequence && (current !== undefined || result !== 'sent')) return
+    if (result === 'received' && !receipt.router?.received) store.receipts.received(id)
+    if (result === 'waiting' || result === 'received') throw new Later('Waiting for channel delivery confirmation')
     store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
   }
 }

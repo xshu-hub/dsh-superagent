@@ -58,7 +58,7 @@ export interface AssessorHost {
   /** Thread context reader for `trigger`'s Source, or `undefined` when the Source has none. */
   threadContext(trigger: Trigger): TriggerContext | undefined
   /** Delivers a candidate card to its Router Session once per request ID, resolving after the Session receives it. */
-  deliver(candidate: Candidate, requestId: string, text: string): Promise<void>
+  deliver(candidate: Candidate, requestId: string, text: string): Promise<void | boolean>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
 }
 
@@ -93,8 +93,11 @@ export class MasterAssessor implements Assessor {
     host.effects.handle('assessment', async ({ triggerId }, evalId) => {
       const candidate = this.host.engine.candidate(triggerId)
       if (candidate?.evalId !== evalId) return
-      await this.host.deliver(candidate, `candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
-      this.host.engine.candidateDelivered(evalId)
+      const delivered = await this.host.deliver(candidate, `candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
+      if (delivered !== false) this.host.engine.candidateDelivered(evalId)
+      else if (this.host.engine.candidate(triggerId)?.evalId === evalId) {
+        this.host.engine.decide(triggerId, { evalId, kind: 'unavailable', reason: 'The originating Router session is unavailable' })
+      }
     }, { limit: () => host.paused() ? 0 : Number.POSITIVE_INFINITY })
   }
   /** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session. */

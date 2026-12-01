@@ -1,6 +1,6 @@
 /** Formats background notices and steering relays delivered to Router Sessions via the effect queue. */
 import { randomUUID } from 'node:crypto'
-import { followupOwners, key, liveTicket, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
+import { followupOwners, key, latestAssignment, liveTicket, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
 import { triggerMessage } from '../executor/dsh.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
@@ -58,6 +58,12 @@ export const threadFollowedNotice = (ticketId: string, thread: string, reason: s
 
 /** Steering relay payload for a Router Session: `id` is the request ID that makes delivery idempotent, and `text` is the message body. */
 export interface Relay { id: string; text: string }
+
+/** Stamp a status relay with the exact assignment report it represents, including same-millisecond replacements. */
+export function reportRef(ticket: Ticket) {
+  const assignment = latestAssignment(ticket), report = assignment?.report
+  return assignment && report ? { ticketId: ticket.id, version: key(assignment.id, report.at, report.state, report.summary) } : undefined
+}
 const FOLLOWUP_NOTE = 'Its ticket\'s worker has it and decides; act only if the person asks to stop the work '
   + '(orchestrator_route kind stop with this trigger_id).'
 /**

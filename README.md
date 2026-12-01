@@ -36,3 +36,7 @@ Read the numbered documents in order; each builds only on the ones before it.
 ## License
 
 [MIT](LICENSE)
+
+### Router 与 Worker 对话
+
+在来源工作区的 Superagent Router 中发起任务、补充要求、回答工单问题或要求停工。同一 Router 可管理多个项目。独立需求分条发送；跟进或停止时写明项目、任务名称或工单号。Git 项目可启用 DSH 的“变更请求与工作树”，Worker 从已提交基线创建独立工作树；已有自定义准备命令的部署沿用原方式。看板可查看不同工作区的工单，每个 Worker 在自己的执行目录工作。直接发给 Worker 的消息属于现场沟通，正式跟进和停工请发给来源 Router。中断 Worker 当前轮次后，工单仍可继续跟进。

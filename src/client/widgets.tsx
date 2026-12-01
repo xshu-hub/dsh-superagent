@@ -60,7 +60,7 @@ export function MarkdownLite({ text }: { text: string }) {
 export function SessionButton({ sessionId, label, icon = 'session',
   variant = 'ghost' }: { sessionId: string; label?: string; icon?: IconName; variant?: 'ghost' | 'outline' }) {
   const { t, openSession, notify } = usePanel()
-  return <Button variant={variant} size="sm" icon={<Icon name={icon} size={14} />}
+  return <Button variant={variant} size="sm" title={icon === 'session' ? t('workerChatHint') : undefined} icon={<Icon name={icon} size={14} />}
     onClick={() => { openSession(sessionId).catch(error => notify(errorText(error))) }}>{label ?? t('openSession')}</Button>
 }
 

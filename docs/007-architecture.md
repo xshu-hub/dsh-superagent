@@ -123,6 +123,7 @@ The client bundle (`src/client/index.tsx`) registers only the **Superagent** sid
 | `src/app/views/tickets.ts` | `ticketList`, `ticketDetail`, `ticketSearch`, `boardCounts` and `buildTicketTimeline` for the task panel API |
 | `src/app/views/telemetry.ts` | `inspectWorkspaceGit` and `inspectSessionTelemetry` extracting Git diff facts and Worker Session token/step/tool metrics |
 | `src/executor/dsh.ts` | `DshExecutor`, parallel workspace preparation and worker turn lifecycle without concurrency slot caps |
+| `src/executor/worktree.ts` | Detects the bound project repository and verifies the Worker Session’s Forge checkout before use |
 | `src/executor/background.ts` | Tracks, inspects and stops worker background shell jobs and subagents |
 | `src/infra/commands.ts` | Subprocess CLI runner (`run`, `git`) with sanitized environment |
 | `src/infra/environment.ts` | Worker gitconfig, blocked-command shims and repository credential checks |

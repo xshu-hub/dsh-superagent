@@ -33,6 +33,8 @@ const BASE_TICKET = {
   deliveryError: undefined,
   sessionId: 'worker-t1',
   routerSessionId: 'router-1',
+  routerAvailability: undefined,
+  answerSession: undefined,
   routerTitle: '修复登录页回归',
   model: 'deepseek-account/deepseek-flash',
   background: { runningJobs: 0, runningSubagents: 0 },

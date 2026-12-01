@@ -7,6 +7,7 @@ export class Later extends Error {}
 export const FAILURES_BEFORE_ERROR = 3
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
+import type { reportRef } from './notices.ts'
 
 export interface EffectPayloads {
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
@@ -16,9 +17,9 @@ export interface EffectPayloads {
   /** Hand a ticket's waiting Inputs to its running Assignment; the key is the Ticket ID. */
   delivery: { ticketId: string }
   /** Steer a report or a candidate into a Router Session; the key is the request ID. */
-  relay: { sessionId: string; text: string }
+  relay: { sessionId: string; text: string; legacyDestination?: true; report?: ReturnType<typeof reportRef> }
   /** Inject a notice into a Router Session without waking it; the key names what it reports. */
-  notice: { sessionId: string; value: Record<string, unknown>; summary: string }
+  notice: { sessionId: string; value: Record<string, unknown>; summary: string; legacyDestination?: true }
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */
   reply: Record<string, never>
 }
@@ -29,15 +30,15 @@ interface Handler<K extends EffectKind> {
   limit: () => number
   /** Initial and maximum retry backoff delays, in milliseconds. */
   retry: readonly [number, number]
-  /** Effects run one at a time in queue order, and a failed one holds back later rows of the same kind. */
-  ordered: boolean
+  /** Order the whole kind or only rows targeting the same session, including rows in backoff. */
+  ordered: boolean | 'session' | 'channel'
   /** When true, repeated failures do not mark the effect kind's health entry as `error` (used when failures are already surfaced on a ticket). */
   quiet: boolean
 }
 type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'quiet'>>
 /** `seq` preserves the row's queue position; `generation` increments on payload updates so a running attempt does not delete a newer payload. */
-interface Row { key: string; value: string; seq: number; generation: number; attempts: number; due: number }
-type Task = { kind: EffectKind; key: string; done: Promise<void> }
+interface Row { key: string; value: string; seq: number; generation: number; attempts: number; due: number; destination?: string | null }
+type Task = { kind: EffectKind; key: string; destination: Row['destination']; done: Promise<void> }
 
 /**
  * Durable SQLite-backed queue that persists side effects inside command transactions and dispatches them after commit.
@@ -58,19 +59,27 @@ export class Effects {
     this.seq = Number(store.db.prepare('SELECT IFNULL(MAX(seq), 0) AS seq FROM effect').get()?.seq ?? 0)
   }
   /** Upserts an effect in the caller's transaction, coalescing with any waiting row of the same kind and key while keeping its queue position. */
-  enqueue<K extends EffectKind>(kind: K, key: string, payload: EffectPayloads[K]): void {
+  enqueue<K extends EffectKind>(kind: K, key: string, payload: EffectPayloads[K],
+    options: { delayMs?: number; sequence?: number } = {}): void {
+    const sequence = options.sequence ?? this.seq + 1
+    this.seq = Math.max(this.seq, sequence)
     this.store.db.prepare(`INSERT INTO effect (kind, key, value, seq, due, since) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(kind, key) DO UPDATE
       SET value = excluded.value, generation = generation + 1, attempts = 0, error = '', due = excluded.due`)
-      .run(kind, key, JSON.stringify(payload), ++this.seq, this.now(), new Date(this.now()).toISOString())
+      .run(kind, key, JSON.stringify(payload), sequence, this.now() + (options.delayMs ?? 0), new Date(this.now()).toISOString())
     this.kick()
   }
   handle<K extends EffectKind>(kind: K, run: Handler<K>['run'], options: Options<K> = {}): void {
     if (this.handlers.has(kind)) throw new Error(`The ${kind} effects already have a handler`)
     this.health.set(kind, this.board.claim(kind))
-    const { limit = () => 1, retry = [2000, 60_000], ordered = false, quiet = false } = options
-    this.handlers.set(kind, { run, limit: ordered ? () => Math.min(1, limit()) : limit, retry, ordered, quiet } as unknown as Handler<never>)
+    const { ordered = false, limit = () => ordered === 'session' ? Infinity : 1, retry = [2000, 60_000], quiet = false } = options
+    this.handlers.set(kind, { run, limit, retry, ordered, quiet } as unknown as Handler<never>)
     this.report(kind)
     this.kick()
+  }
+  /** Queue position stays stable across retries and changes when a cancelled item is queued again. */
+  sequence(kind: EffectKind, key: string): number | undefined {
+    const row = this.store.db.prepare('SELECT seq FROM effect WHERE kind=? AND key=?').get(kind, key)
+    return row ? Number(row.seq) : undefined
   }
   pending(kind: EffectKind, key?: string): boolean {
     return key === undefined ? !!this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? LIMIT 1').get(kind) : !!this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? AND key = ?').get(kind, key)
@@ -87,10 +96,11 @@ export class Effects {
     queueMicrotask(() => { this.scheduled = false; this.dispatch() })
   }
   /** Resolves once no effect of `kind` (or of any kind) is running and none can start because none is due or `limit()` has no room. */
-  async idle(kind?: EffectKind): Promise<void> {
+  async idle(kind?: EffectKind, destination?: string): Promise<void> {
     for (;;) {
       this.dispatch()
-      const running = [...this.tasks].filter(task => kind === undefined || task.kind === kind).map(task => task.done)
+      const running = [...this.tasks].filter(task => (kind === undefined || task.kind === kind)
+        && (destination === undefined || task.destination === destination)).map(task => task.done)
       if (!running.length) return
       await Promise.allSettled(running)
     }
@@ -104,16 +114,31 @@ export class Effects {
     if (!this.started || this.stopped) return
     for (const [kind, handler] of this.handlers) {
       try {
-        const running = new Set([...this.tasks].filter(task => task.kind === kind).map(task => task.key))
+        const active = [...this.tasks].filter(task => task.kind === kind)
+        const running = new Set(active.map(task => task.key))
+        const destinations = new Set(active.map(task => task.destination))
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.
-        const rows = (handler.ordered
+        const rows = (handler.ordered === 'session'
+          ? this.store.db.prepare(`SELECT * FROM (
+              SELECT key, value, seq, generation, attempts, due, destination,
+                row_number() OVER (PARTITION BY destination ORDER BY seq) AS position
+              FROM (SELECT *, CASE WHEN json_valid(value) THEN value ->> '$.sessionId' END AS destination
+                    FROM effect WHERE kind = ?)
+            ) WHERE position = 1 AND due <= ? ORDER BY seq`).all(kind, this.now())
+          : handler.ordered === 'channel'
+          ? this.store.db.prepare(`SELECT e.*, json_array(o.value ->> '$.channel.source', o.value ->> '$.channel.thread') AS destination
+              FROM effect e LEFT JOIN outbox o ON o.id=e.key WHERE e.kind=? AND e.due<=? ORDER BY e.seq`).all(kind, this.now())
+          : handler.ordered
           ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
           : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq')
             .all(kind, this.now())) as unknown as Row[]
-        const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key))
+        const ready = handler.ordered === true && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key)
+          && (handler.ordered !== 'session' || !destinations.has(row.destination)))
         let room = ready.length ? handler.limit() - running.size : 0
         for (const row of ready) {
+          if (handler.ordered === 'channel' && destinations.has(row.destination)) continue
           if (room-- <= 0) break
+          destinations.add(row.destination)
           this.run(kind, handler, row)
         }
         if (this.broken.delete(kind)) this.report(kind)
@@ -121,7 +146,7 @@ export class Effects {
     }
   }
   private run(kind: EffectKind, handler: Handler<never>, row: Row): void {
-    const task: Task = { kind, key: row.key, done: Promise.resolve() }
+    const task: Task = { kind, key: row.key, destination: row.destination, done: Promise.resolve() }
     task.done = this.attempt(kind, handler, row)
       .catch((error: unknown) => { this.failed(kind, error) })
       .finally(() => { this.tasks.delete(task); this.kick() })

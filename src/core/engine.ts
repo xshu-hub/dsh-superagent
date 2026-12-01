@@ -1,6 +1,6 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
-import { isoTime, liveTicket } from './model.ts'
+import { isoTime, liveTicket, threadKey } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
@@ -97,7 +97,25 @@ export class Engine {
    * ticket's worker still decides the Trigger and the outcome is not a stop, or an inferred candidate is accepted outside `auto`
    * mode or without enabled matching rules.
    */
-  decide(triggerId: string, outcome: Outcome): Decision { return this.repo.atomic(() => this.evals.decide(triggerId, outcome)) }
+  decide(triggerId: string, outcome: Outcome): Decision {
+    return this.repo.atomic(() => {
+      const individual = this.repo.triggers.get(triggerId)?.individuallyRouted
+      const existing = individual && this.repo.triggers.disposition(triggerId)
+      if (existing?.routedTo) {
+        const previous = existing.decisionId && this.repo.decisions.get(existing.decisionId)
+        if (previous && previous.kind === outcome.kind && previous.ticketId === existing.routedTo.ticketId
+          && (outcome.kind !== 'stop' || previous.ticketId === outcome.ticketId)) return previous
+        throw new UserError('alreadyRouted')
+      }
+      if (existing?.filtered) throw new UserError('notAdmissible', { reason: existing.filtered.code })
+      const decision = this.evals.decide(triggerId, outcome)
+      if (individual && decision.ticketId && (decision.kind === 'accept' || decision.kind === 'stop')) {
+        this.repo.triggers.saveDisposition(triggerId, { ...this.repo.triggers.disposition(triggerId)!,
+          routedTo: { kind: decision.kind, ticketId: decision.ticketId } })
+      }
+      return decision
+    })
+  }
   /**
    * Attach a Trigger to a ticket that the message points at: the ticket follows the Trigger's Threads and receives it as an
    * Input with the routing note, and the Eval that holds the Trigger ends, since the ticket has it now; the other Triggers of
@@ -111,10 +129,21 @@ export class Engine {
       // A message this ticket's worker handed back is not its work: attached here, no worker would decide it, and it could not be handed back again.
       const handedBack = this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)
       if (handedBack) throw new UserError('handedBackHere')
+      const source = this.repo.triggers.get(triggerId)
+      const prior = this.repo.triggers.disposition(triggerId)
+      if (source?.individuallyRouted) {
+        if (prior?.routedTo?.kind === 'attach' && prior.routedTo.ticketId === ticketId) return this.repo.tickets.get(ticketId)!
+        if (prior?.routedTo) throw new UserError('alreadyRouted')
+        const thread = this.repo.threads.get(threadKey(source.threads[0]!))!
+        const gate = this.options.policy().gate(source, thread, thread.subscriptions.flatMap(id => this.repo.tickets.get(id) ?? []))
+        if (prior?.filtered || !gate.admissible || gate.strength !== 'explicit') throw new UserError('notExplicit')
+      }
       const trigger = this.tickets.attachable(ticketId, triggerId)
       this.evals.withdraw(trigger)
       this.tickets.attach(ticketId, trigger, note)
       this.evals.routed(triggerId, ticketId)
+      if (source?.individuallyRouted) this.repo.triggers.saveDisposition(triggerId, { ...this.repo.triggers.disposition(triggerId)!,
+        routedTo: { kind: 'attach', ticketId } })
       this.tickets.wake(ticketId)
       return this.repo.tickets.get(ticketId)!
     })

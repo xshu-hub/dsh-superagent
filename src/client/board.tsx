@@ -128,6 +128,9 @@ export function WorkspaceChangesSection({ detail }: { detail: TicketPageView }) 
   const git = workspace.git
   const rows: [string, ReactNode][] = [
     ...(workspace.worktreeName ? [[t('worktreeLabel'), <span className="dt-mono">{workspace.worktreeName}</span>] as [string, ReactNode]] : []),
+    ...(workspace.targetDirectory ? [[t('targetWorkspace'), <span className="dt-mono">{workspace.targetDirectory}</span>] as [string, ReactNode]] : []),
+    ...(workspace.baseCommit ? [[t('baseCommit'), <span className="dt-mono">{workspace.baseCommit}</span>] as [string, ReactNode]] : []),
+    [t('originWorkspace'), <span className="dt-mono">{workspace.originDirectory || t('empty')}</span>],
     [t('executionDirectory'), <span className="dt-mono">{workspace.directory || t('empty')}</span>],
   ]
   return <div className="dt-inspector-stack">
@@ -425,9 +428,12 @@ function IssuePeek({ ticket, onClose }: { ticket: TicketRow; onClose: () => void
       <div className="dt-inspector-body">
         {tab === 'summary' && <div className="dt-inspector-stack">
           {detailError && <LoadState error={detailError} loading={false} />}
-          {ticket.attention && <div className="dt-banner">
+          {ticket.routerAvailability && ticket.routerAvailability !== 'active' && <p className="dt-banner">{t(ticket.routerAvailability)}</p>}
+        {ticket.attention && <div className="dt-banner">
             <span className="dt-banner-label">{t('attentionPrefix')}</span>
             <MarkdownLite text={ticket.attention.question} />
+            {ticket.answerSession &&
+              <SessionButton variant="outline" icon="message" sessionId={ticket.answerSession} label={t('answerInRouter')} />}
           </div>}
           {ticket.note?.error && <p className="dt-banner dt-danger dt-mono">{ticket.note.text}</p>}
           {detail && <TelemetryCard detail={detail} />}

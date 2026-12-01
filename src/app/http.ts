@@ -1,4 +1,5 @@
 /** Loopback-only read-only HTTP routes with same-origin enforcement for the task panel. */
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import { isLoopbackHost } from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -62,6 +63,7 @@ const views = (runtime: HttpHost): ViewHost => ({
   store: runtime.store,
   sources: runtime.sources,
   links: runtime.links(),
+  archivedRouter: id => runtime.ctx?.workspaceRegistry?.archivedSessionIds?.includes(id as SessionId) ?? false,
   ...(runtime.executor.liveWorker ? { liveWorker: (ticket: Ticket) => runtime.executor.liveWorker!(ticket) } : {}),
 })
 
@@ -80,6 +82,7 @@ async function ticketPage(runtime: HttpHost, id: string) {
   const ticket = runtime.store.tickets.get(id)
   if (!detail || !ticket) throw new RouteError(404, 'Ticket not found')
   const environment = runtime.configured() ? runtime.ticketEnvironment(ticket) : []
+  const originPath = runtime.store.triggers.get(ticket.origin.triggerId)?.meta.workspacePath
   const directory = ticket.execution?.directory ?? ''
   const [git, backgroundTasks, telemetry] = await Promise.all([
     inspectWorkspaceGit(runtime.commands, directory || undefined),
@@ -92,7 +95,14 @@ async function ticketPage(runtime: HttpHost, id: string) {
     ...detail,
     ...(telemetry.model && !detail.model ? { model: telemetry.model } : {}),
     environment,
+    receipts: runtime.store.read.ticketReceipts(id).map(receipt => ({
+      id: receipt.id, text: receipt.text, phase: receipt.status === 'sent' && !receipt.router ? 'historical' as const
+        : receipt.status === 'pending' && receipt.router?.received ? 'received' as const : receipt.status,
+    })),
     workspace: {
+      originDirectory: typeof originPath === 'string' ? originPath : '',
+      ...(ticket.execution?.target ? { targetDirectory: ticket.execution.target.path } : {}),
+      ...(ticket.execution?.worktree ? { baseCommit: ticket.execution.worktree.baseCommit } : {}),
       directory,
       worktreeName: detail.worktreeName,
       git,

@@ -1,17 +1,18 @@
 /** Lifecycle, prompt/tool decoration, message delivery, and budget retry tracking for Router and Worker DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { MessageId } from '@deepseek-ai/dsh-llm'
+import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { z } from 'zod'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { currentPreset, ROUTER_PRESET } from '../sources/dsh.ts'
+import { currentPreset, ROUTER_PRESET, routerToolSession } from '../sources/dsh.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
-import type { Effects } from './effects.ts'
+import { Later, type Effects, type EffectPayloads } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
+import { reportRef } from './notices.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import type { PromptVersion, Prompts } from './prompts.ts'
@@ -26,9 +27,9 @@ export const WORKER_PRESET = 'dsh-superagent-worker'
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'delete' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose'>
-  readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
+  readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending' | 'sequence'>
   readonly health: HealthEntry
   readonly lifetime: AbortSignal
   closing(): boolean
@@ -37,6 +38,11 @@ export interface SessionsHost {
 }
 
 interface SessionBinding { disposers: (() => void)[]; role: 'orchestrator' | 'worker'; subagent?: true }
+
+function queuedDestination(sessionId: unknown): string {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('Queued Router message has no destination. Check the previous database’s master-id.')
+  return sessionId
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -76,17 +82,37 @@ export class Sessions {
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
-    host.effects.handle('relay', ({ sessionId, text }, requestId) => this.deliverIfPresent(sessionId, requestId, text, 'steer'), { ordered: true })
-    host.effects.handle('notice', ({ sessionId, value, summary }, name) => this.inject(sessionId, name, value, summary), { ordered: true })
+    host.effects.handle('relay', async (payload, requestId) => {
+      const { sessionId, text, legacyDestination } = payload
+      await this.sendToRouter(queuedDestination(sessionId), key(requestId), text, 'steer', legacyDestination, { requestId, payload })
+    }, { ordered: 'session' })
+    host.effects.handle('notice', ({ sessionId, value, summary, legacyDestination }, name) => {
+      const text = JSON.stringify(value)
+      return this.sendToRouter(queuedDestination(sessionId), `notice:${name}:${key(text)}`, text, { inject: summary }, legacyDestination).then(() => {})
+    }, { ordered: 'session' })
   }
   /** Subscribes to host agent and preset events so Router and Worker sessions are decorated synchronously before their first step. */
   install(): void {
     const ctx = this.ctx
+    for (const marker of this.host.store.keys(KV.sessions.queuedRelay)) {
+      const relay = this.host.store.get(marker)
+      if (relay && !this.host.effects.pending('relay', relay.requestId)) {
+        this.host.effects.enqueue('relay', relay.requestId, relay.payload, { sequence: relay.sequence })
+      }
+    }
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
     })
     ctx.on('session/event', (session, event) => {
+      if (event.type === 'user/message' && event.data.source.kind === 'dsh-superagent') {
+        const marker = KV.sessions.queuedRelay(event.data.id)
+        if (this.host.store.get(marker)?.payload.sessionId === session.id) {
+          void Promise.resolve().then(() => ctx.sessionPersistence.flush()).then(() => {
+            if (!this.host.closing()) this.host.store.delete(marker)
+          }).catch(error => ctx.logger.warn('Router inbox checkpoint failed: %s', String(error)))
+        }
+      }
       const data = event.data as { agentPreset?: string } | undefined
       if ((event.type as string) === 'agent-preset/selected') {
         const live = ctx.agents.get(session.id)
@@ -122,11 +148,13 @@ export class Sessions {
     if (ticketOfSession(agent.id) !== undefined) return
     if (preset === ROUTER_PRESET) {
       this.decorate(agent, 'orchestrator')
+      this.host.store.set(KV.sessions.routerAvailability(agent.id), 'active')
     } else if (this.bindings.get(agent)?.role === 'orchestrator') {
       this.release(agent)
+      this.host.store.set(KV.sessions.routerAvailability(agent.id), 'switched')
     }
   }
-  /** Resolves or creates a managed session `id` in workspace `cwd`, initializes its role model, decorates it, and sets `danger-full-access`. */
+  /** Resolves or creates a managed session and applies the worker permission preset only to workers. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
@@ -137,10 +165,11 @@ export class Sessions {
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
+    if (role === 'orchestrator' && !this.routed(result.agent)) throw new Later('The session has not selected Superagent Router')
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     this.decorate(result.agent, role)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    if (role === 'worker') ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -156,33 +185,104 @@ export class Sessions {
     await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
   /** Deliver a relay or candidate to a Router Session if it still exists and is not archived; silently skips deleted/archived chats. */
-  async deliverIfPresent(sessionId: string | undefined, requestId: string, text: string, mode: 'queue' | 'steer'): Promise<void> {
-    if (!sessionId) return
-    if (this.ctx.workspaceRegistry?.archivedSessionIds?.includes(sessionId as SessionId)) return
+  async deliverIfPresent(sessionId: string | undefined, requestId: string, text: string, mode: 'queue' | 'steer'): Promise<boolean> {
+    if (!sessionId) return false
+    return this.sendToRouter(sessionId, key(requestId), text, mode)
+  }
+  private relayCurrent(requestId: string, { sessionId, report }: EffectPayloads['relay']): boolean {
+    if (report) {
+      const ticket = this.host.store.tickets.get(report.ticketId)
+      if (!ticket || ticket.ended?.outcome === 'stopped' || reportRef(ticket)?.version !== report.version) return false
+    }
+    const prefix = sessionId + ':attention:'
+    if (!requestId.startsWith(prefix)) return true
+    const [ticketId, attentionId] = requestId.slice(prefix.length).split(':')
+    const ticket = ticketId && this.host.store.tickets.get(ticketId)
+    return !!ticket && !ticket.ended && !!attentionId && ticket.attention?.id === attentionId
+  }
+
+  /** A host step can decline or remove a claimed message before it enters Session history. */
+  retryClaimed(agent: Agent, messages: readonly UserMessage[]): void {
+    for (const message of messages) {
+      if (message.source.kind !== 'dsh-superagent') continue
+      const marker = KV.sessions.queuedRelay(message.id)
+      const relay = this.host.store.get(marker)
+      if (relay?.payload.sessionId !== agent.id) continue
+      if (this.relayCurrent(relay.requestId, relay.payload)) {
+        this.host.effects.enqueue('relay', relay.requestId, relay.payload, { sequence: relay.sequence, delayMs: 2000 })
+      }
+      else this.host.store.delete(marker)
+    }
+  }
+  /** Recheck a claimed relay before the host exposes it to the model. */
+  admitRelay(agent: Agent, message: UserMessage): boolean {
+    if (message.source.kind !== 'dsh-superagent' || ticketOfSession(agent.id) !== undefined) return true
+    const marker = KV.sessions.queuedRelay(message.id)
+    const relay = this.host.store.get(marker)
+    const archived = this.ctx.workspaceRegistry?.archivedSessionIds?.includes(agent.id)
+    if (!relay) return !archived && this.routed(agent)
+    if (relay.payload.sessionId !== agent.id) return false
+    if (archived || !this.relayCurrent(relay.requestId, relay.payload)) {
+      this.host.store.delete(marker)
+      return false
+    }
+    if (this.routed(agent)) return true
+    this.host.effects.enqueue('relay', relay.requestId, relay.payload, { sequence: relay.sequence })
+    return false
+  }
+  private async sendToRouter(sessionId: string, deliveryId: string, text: string, mode: 'queue' | 'steer' | { inject: string },
+    legacyDestination = false, relay?: { requestId: string; payload: EffectPayloads['relay'] }): Promise<boolean> {
+    const availability = KV.sessions.routerAvailability(sessionId)
+    if (this.ctx.workspaceRegistry?.archivedSessionIds?.includes(sessionId as SessionId)) {
+      this.host.store.set(availability, 'archived')
+      if (relay && !legacyDestination) this.host.store.delete(KV.sessions.queuedRelay(messageId(deliveryId)))
+      if (legacyDestination) throw new Error(`Previous Router session ${sessionId} is archived`)
+      return false
+    }
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) {
-      if (result.error.code === 'session/not-found') return
+      if (result.error.code === 'session/not-found') {
+        this.host.store.set(availability, 'missing')
+        if (relay && !legacyDestination) this.host.store.delete(KV.sessions.queuedRelay(messageId(deliveryId)))
+        if (legacyDestination) throw new Error(`Previous Router session ${sessionId} is missing`)
+        return false
+      }
       throw result.error
     }
-    await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime)
+    const marker = KV.sessions.queuedRelay(messageId(deliveryId))
+    const current = () => !relay || this.relayCurrent(relay.requestId, relay.payload)
+    if (!current()) {
+      // An old inbox copy still needs its marker until pre-step discards it.
+      if (result.agent.status === 'idle' && ![...result.agent.inbox.nextTurn, ...result.agent.inbox.nextStep].some(item => item.id === messageId(deliveryId))) {
+        this.host.store.delete(marker)
+      }
+      return false
+    }
+    const authorize = () => {
+      if (this.ctx.workspaceRegistry?.archivedSessionIds?.includes(result.agent.id)) throw new Later('Router archived during delivery')
+      if (!this.routed(result.agent)) {
+        this.host.store.set(availability, 'switched')
+        throw new Later('Waiting for the originating session to select Superagent Router')
+      }
+      if (!current()) throw new Later('The question changed during delivery')
+    }
+    authorize()
+    if (relay) this.host.store.set(marker, { ...relay, sequence: this.host.effects.sequence('relay', relay.requestId) })
+    const recorded = await this.agentDelivery.send(result.agent, deliveryId, text, mode, this.host.lifetime, authorize)
+    if (relay && recorded) this.host.store.delete(marker)
+    if (this.routed(result.agent)) this.host.store.set(availability, 'active')
+    return true
   }
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the originating Router Session `sessionId`. */
-  relay(sessionId: string | undefined, requestId: string, text: string): void {
+  relay(sessionId: string | undefined, requestId: string, text: string, report?: ReturnType<typeof reportRef>): void {
     if (!sessionId) return
-    this.host.effects.enqueue('relay', `${sessionId}:${requestId}`, { sessionId, text })
+    this.host.effects.enqueue('relay', `${sessionId}:${requestId}`, { sessionId, text, ...(report ? { report } : {}) })
   }
   /** Enqueues a durable background notice for injection into Router Session `sessionId`. */
   notify(sessionId: string | undefined, name: string, value: Record<string, unknown>, summary: string): void {
     if (!sessionId) return
     this.host.effects.enqueue('notice', `${sessionId}:${name}`, { sessionId, value, summary })
-  }
-  private async inject(sessionId: string | undefined, name: string, value: Record<string, unknown>, summary: string): Promise<void> {
-    if (!sessionId || this.ctx.workspaceRegistry?.archivedSessionIds?.includes(sessionId as SessionId)) return
-    const resolved = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
-    if ('error' in resolved) return
-    const text = JSON.stringify(value)
-    await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime)
   }
   promptVersion(sessionId: string): PromptVersion {
     const revision = this.host.store.get(KV.sessions.prompts(sessionId))?.at(-1)
@@ -199,7 +299,11 @@ export class Sessions {
           const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
           return image ? [text, { type: 'image' as const, attachment: image }] : [text]
         } },
-        execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
+        execute: (args, execution) => {
+          if (binding.role !== 'orchestrator') return execute(schema.parse(args), execution.signal)
+          if (this.bindings.get(agent) !== binding || !this.routed(agent)) throw new Error('The originating session is no longer a Superagent Router')
+          return routerToolSession.run(agent.id, () => execute(schema.parse(args), execution.signal))
+        } }))
     }
   }
   modelRetry(sessionId: string | undefined) {
@@ -226,9 +330,6 @@ export class Sessions {
     const role = master ? 'orchestrator' : 'worker'
     const binding: SessionBinding = { disposers: [], role }
     this.bindings.set(agent, binding)
-    if (master && this.ctx.permissionPresets) {
-      try { this.ctx.permissionPresets.set(agent.session, 'danger-full-access') } catch { /* Optional in unit-test stubs. */ }
-    }
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()

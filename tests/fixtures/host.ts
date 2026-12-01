@@ -3,7 +3,8 @@
  * a test chat SourceKind (`feishu`), allowed member Alice (`ou_alice`), listened chat `oc_team`, and `auto` eval mode.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
@@ -363,7 +364,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
-  async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) }
+  async function stop() { await runtime.stop(); vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }) }
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
   return {

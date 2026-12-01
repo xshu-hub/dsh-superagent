@@ -205,3 +205,23 @@ it('refuses a second handler for a kind', () => {
   effects.handle('relay', async () => {})
   expect(() => effects.handle('relay', async () => {})).toThrow('The relay effects already have a handler')
 })
+
+it('holds a session behind an in-flight cancelled row while another session drains', async () => {
+  const hold = deferred<void>()
+  const started: string[] = []
+  effects.handle('relay', async ({ text }) => {
+    started.push(text)
+    if (text === 'cancelled') await hold.promise
+  }, { ordered: 'session' })
+  effects.enqueue('relay', 'first', relay('cancelled'))
+  try {
+    await vi.waitFor(() => expect(started).toEqual(['cancelled']))
+    effects.cancel('relay', 'first')
+    effects.enqueue('relay', 'next', relay('next'))
+    effects.enqueue('relay', 'first', relay('replacement'))
+    effects.enqueue('relay', 'other', { sessionId: 'other', text: 'independent' })
+    await vi.waitFor(() => expect(started).toEqual(['cancelled', 'independent']))
+  } finally { hold.resolve() }
+  await effects.idle()
+  expect(started).toEqual(['cancelled', 'independent', 'next', 'replacement'])
+})
