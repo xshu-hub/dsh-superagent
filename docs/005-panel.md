@@ -2,6 +2,12 @@
 
 The browser panel (`src/client/*`) is a **pure read-only Kanban board** aligned with `multica-ai/multica`'s board surface and `OrchestratorInc/agent-orchestrator`'s automatic runtime telemetry. Users start and follow up on work directly in DSH chat by choosing the **Superagent Router** preset; the panel automatically projects parallel execution state across 5 Kanban columns with zero manual fields.
 
+## Profile and memory
+
+Open **画像与记忆 / Profile & memory** from the board toolbar. Choose personal, current project, or both scopes. Workspace selection uses the registered repository, and a project override is reflected in the selected workspace's effective status. The panel groups records by dimension and supports filtering by status and text. Open a record's evidence to read the user's original message, inspect available prior context, or jump to the source session. Excerpt search matches evidence that has been loaded. Corrections and confirmed forget operations use the same SQLite records as Router and Worker. Concurrent edits return a conflict and let the user reload.
+
+DSH peers reviewed for this surface include [dsh-memory-manager](https://github.com/MoonlitDropOfBlood/dsh-memory-manager), [dsh-hermes-memory](https://github.com/isheng-eqi/dsh-hermes-memory), and [dsh-memoir's source-turn navigation](https://github.com/Qinling-Melon-Farmers/dsh-memoir/blob/d12e514/src/client/panel.tsx). Agent and chat memory references include [Hermes](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory/), [LibreChat User Memory](https://www.librechat.ai/docs/features/memory), and [Open WebUI personalization](https://github.com/open-webui/open-webui/blob/main/src/lib/components/chat/Settings/Personalization.svelte).
+
 ## Pure Kanban Surface
 
 1. **Slim 48px Board Bar (No Title or Search Clutter)**:

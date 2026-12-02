@@ -7,6 +7,7 @@ import { createPortal } from 'react-dom'
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(' ')
 
 const ICON_PATHS = {
+  memory: 'M4 7l8-4 8 4-8 4zM4 12l8 4 8-4M4 17l8 4 8-4',
   'chevron-left': 'M15 5l-7 7 7 7',
   'chevron-right': 'M9 5l7 7-7 7',
   'chevron-down': 'M5 9l7 7 7-7',

@@ -16,10 +16,12 @@ import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import { inspectSessionTelemetry, inspectWorkspaceGit } from './views/telemetry.ts'
 import { boardCounts, ticketDetail, ticketList, ticketSearch } from './views/tickets.ts'
+import { MemoryPanelError, panelChange, type MemoryPanelStore } from './memory-panel.ts'
 
 const TICKET_STATES = ['all', 'open', 'todo', 'in_progress', 'in_review', 'blocked', 'done', 'person', 'working', 'idle', 'ended'] as const
 
 export interface HttpHost {
+  readonly memoryPanel?: MemoryPanelStore
   readonly ctx?: Context
   readonly store: Store
   readonly sources: SourceRegistry
@@ -55,6 +57,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
+  if (error instanceof MemoryPanelError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
@@ -164,6 +167,35 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         const url = new URL(req.url ?? '/', `http://${req.headers.host}`)
         const segments = url.pathname.replace(/^\/orchestrator\/api\/?/, '').split('/').filter(Boolean)
         const method = req.method ?? 'GET'
+        if (segments.length === 1 && segments[0] === 'memory' && runtime.memoryPanel) {
+          const connection = ctx.get('connection')
+          const admission = connection?.admit(req)
+          if (!admission || 'rejection' in admission || admission.peer.id !== connection?.browserPeer.id) {
+            json(res, admission && 'rejection' in admission ? admission.rejection : 403, { error: 'Authenticated local browser required.' }); return
+          }
+          await runtime.ready
+          if (method === 'GET') {
+            const id = url.searchParams.get('workspaceId'), session = url.searchParams.get('session')
+            json(res, 200, session ? await runtime.memoryPanel.evidence(id, session, url.searchParams.get('message') ?? '') : runtime.memoryPanel.list(id))
+            return
+          }
+          if (method === 'POST') {
+            if (req.headers.origin !== `http://${req.headers.host}` || req.headers['content-type']?.split(';')[0] !== 'application/json') {
+              json(res, 403, { error: 'Same-origin JSON request required.' }); return
+            }
+            const chunks: Buffer[] = []
+            let bytes = 0
+            for await (const chunk of req) {
+              const part = Buffer.from(chunk)
+              bytes += part.length
+              if (bytes > 8192) throw new MemoryPanelError(413, 'Request too large.')
+              chunks.push(part)
+            }
+            let body: unknown
+            try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { throw new MemoryPanelError(400, 'Invalid JSON.') }
+            json(res, 200, runtime.memoryPanel.change(panelChange.parse(body))); return
+          }
+        }
         if (method !== 'GET') { json(res, 404, { error: 'Route not found' }); return }
         const matched = match(table, method, segments)
         if (!matched) { json(res, 404, { error: 'Route not found' }); return }

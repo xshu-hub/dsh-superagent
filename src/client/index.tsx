@@ -12,6 +12,13 @@ import { openKnownSession, SessionNavigationError } from '../navigation.ts'
 import { App } from './app.tsx'
 import { en, zh } from './locales.ts'
 import type { T } from './text.ts'
+import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
+
+interface WorkspaceItem { workspaceId: string; path: string; sessionIds: readonly string[] }
+interface MemoryNavigation {
+  useWorkspaces<R>(select: (state: {items: readonly WorkspaceItem[]}) => R): R
+  useSessions<R>(select: (state: SessionListState) => R): R
+}
 
 type ClientContext = Context & { sessions: ISessions }
 const NS = 'dshSuperagent'
@@ -24,7 +31,10 @@ function HammerIcon({ size }: SidebarPanelIconOwnerProps) {
 }
 
 /** Mounted panel wrapper; cancels any pending Session navigation when a new one starts or the panel unmounts. */
-function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
+function Mounted({ ctx, t, useWorkspaces, useSessions }: { ctx: ClientContext; t: T } & MemoryNavigation) {
+  const workspaces = useWorkspaces(state => state.items)
+  const session = useSessions(state => Object.values(state.byId).find(s => 'mainView' in s.retainedBy && s.retainedBy.mainView)?.id)
+  const currentWorkspace = workspaces.find(w => session && w.sessionIds.includes(session))?.workspaceId
   const pending = useRef<AbortController>(undefined)
   useEffect(() => () => { pending.current?.abort() }, [])
   const openSession = useCallback(async (id: string) => {
@@ -37,7 +47,7 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
       throw error
     }
   }, [ctx, t])
-  return <App t={t} openSession={openSession} />
+  return <App t={t} openSession={openSession} currentWorkspace={currentWorkspace} workspaces={workspaces} />
 }
 
 export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']
@@ -46,6 +56,6 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   const t = ctx.locale.bind(NS)
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS, inject: () => ({}) },
-    (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
+    props => <Mounted ctx={ctx} t={props.t} useWorkspaces={props.useWorkspaces} useSessions={props.useSessions} />))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
 }

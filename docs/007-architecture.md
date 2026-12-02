@@ -96,6 +96,7 @@ The client bundle (`src/client/index.tsx`) registers only the **Superagent** sid
 | `src/app/outbox.ts` | `Outbox` durable receipt writer and `reply` effect handler |
 | `src/app/notices.ts` | Router Session notices and worker report/follow-up relays |
 | `src/app/profile-memory.ts` | Scoped preferences, evidence, suppression and ordering in SQLite |
+| `src/app/memory-panel.ts` | Browser owner, workspace scope and version-checked memory edits |
 | `src/app/session-memory.ts` | Human identity and workspace resolution, session context and shared memory tool |
 | `src/app/store.ts` | SQLite `Store` implementation and schema management |
 | `src/app/store-read.ts` | Read-only SQLite queries for Ticket views, timelines and search |
@@ -139,6 +140,9 @@ The client bundle (`src/client/index.tsx`) registers only the **Superagent** sid
 | `src/sources/admission-context.ts` | Bounded Thread message window builder for proactive assessments |
 | `src/client/index.tsx` | Client plugin entry registering the **Superagent** Kanban sidebar view |
 | `src/client/app.tsx` | Top-level read-only Kanban shell: header, capacity pill, search, glossary and board/ticket view switch |
+| `src/client/memory-panel.tsx` | Personal and project memory lists, evidence and editing actions |
+| `src/client/memory-panel.css` | Responsive styles for the memory panel |
+| `src/client/memory-api.ts` | Authenticated memory listing and editing requests |
 | `src/client/provider.tsx` | React context providing localized copy, API polling, search and Session navigation |
 | `src/client/api.ts` | Typed client fetchers and polling hooks for the read-only Kanban API |
 | `src/client/route.ts` | Kanban route state (`board` with optional peek drawer or `ticket` detail view) |

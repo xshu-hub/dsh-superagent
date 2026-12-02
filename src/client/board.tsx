@@ -462,7 +462,7 @@ function IssuePeek({ ticket, onClose }: { ticket: TicketRow; onClose: () => void
 }
 
 export function TaskWorkbench({ state, onOpenGlossary }: { state: StateView; onOpenGlossary: () => void }) {
-  const { t, call } = usePanel()
+  const { t, call, navigate } = usePanel()
   const [scope, setScope] = useState<ScopeMode>('all')
   const [scopeOpen, setScopeOpen] = useState(false)
   const [filterOpen, setFilterOpen] = useState(false)
@@ -659,6 +659,7 @@ export function TaskWorkbench({ state, onOpenGlossary }: { state: StateView; onO
       </div>
 
       <div className="dt-bar-right">
+        <button type="button" className="dt-memory-entry" onClick={() => navigate({ page: 'memory' })}>{t('memoryPanel')}</button>
         {workingTickets.length > 0 && <button type="button" className="dt-working-chip"
           data-active={scope === 'agents' || undefined}
           title={t('activeAgentsBadge', { count: workingTickets.length })}

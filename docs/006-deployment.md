@@ -30,6 +30,8 @@ For example, add the following override to the single-user profile's `cordis.pat
 
 In a Router chat or the Worker of an open ticket you can ask “记住我在架构讨论时优先用 agy”, “查看这个项目的回执约定和依据”, “更正这个项目的回执约定”, or “暂停学习这个项目的回执风格”. Name the project directory when managing a different workspace from a Router chat. Project defaults follow the same Git repository across its worktrees. A model request includes at most 12 effective preferences, prioritizing conditions that match the current task. Asking to list them also shows candidates and source references.
 
+From the Superagent board, open **Profile & memory** (画像与记忆) to inspect personal and project entries. The workspace picker follows the current chat and also lets you inspect another registered project. Expand an entry's evidence to see its source, correct its value or confirm forgetting it. Changes go directly to the same memory store used by Router and Worker.
+
 ## Prerequisites
 
 - Node.js 22.19+ or 24+, npm, git 2.32+
@@ -76,6 +78,8 @@ Open the URL printed in the terminal:
 Stop the process cleanly (`Ctrl+C` or `SIGTERM`) so running Executors cancel gracefully and release the state directory lock.
 
 ## Read-only HTTP API
+
+Memory management uses a separate `/orchestrator/api/memory` route within the same prefix. It requires an authenticated local browser and a configured single-user profile. A same-origin JSON POST edits or forgets one existing entry at its displayed version. A concurrent change returns HTTP 409.
 
 The Kanban board polls four local read-only endpoints under `http://127.0.0.1:<port>/orchestrator/api/` with header `x-orchestrator-request: 1` (requests without that header or from a non-loopback `Origin` receive `403`, and non-`GET` methods receive `404`):
 

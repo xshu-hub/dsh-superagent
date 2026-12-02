@@ -165,6 +165,9 @@ export class ProfileMemory {
           sources: undefined,
         }))
     }
+    return this.managed(owner, project)
+  }
+  managed(owner: string, project: string, includeSuppressedPersonal = false) {
     const rows = this.slots(owner, project)
     const effective = (s: Slot) => {
       if (!['explicit', 'inferred'].includes(s.state)) return false
@@ -179,15 +182,14 @@ export class ProfileMemory {
       .filter(
         (s) =>
           s.state !== 'forgotten' &&
-          !(
-            !s.project &&
-            rows.some(
+          (includeSuppressedPersonal ||
+            s.project ||
+            !rows.some(
               (other) =>
                 other.project &&
                 other.dimension === s.dimension &&
                 (other.state === 'paused' || (other.condition === s.condition && other.state === 'forgotten')),
-            )
-          ),
+            )),
       )
       .map((s) => ({
         scope: s.project || 'personal',
@@ -195,6 +197,7 @@ export class ProfileMemory {
         condition: s.condition,
         value: s.value,
         basis: s.state,
+        version: s.seq,
         effective: effective(s),
         sources: this.evidence(s),
       }))

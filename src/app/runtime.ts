@@ -43,6 +43,7 @@ import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { SessionMemory } from './session-memory.ts'
+import { MemoryPanelStore } from './memory-panel.ts'
 
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
@@ -262,6 +263,7 @@ export class Runtime extends Service implements SourceHost {
     const { ctx, store, sources, commands, executor, health, setup } = this
     return {
       ctx, store, sources, commands, executor, health,
+      memoryPanel: new MemoryPanelStore(store, ctx, this.machine.localMemoryOwner),
       get ready() { return runtime.ready },
       get setupProblem() { return setup.problem },
       configured: () => setup.configured(),

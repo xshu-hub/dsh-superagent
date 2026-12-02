@@ -5,8 +5,11 @@ import { afterEach, beforeEach, expect, it } from 'vitest'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { Store } from '../src/app/store.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
-import { dshKind } from '../src/sources/dsh.ts'
+import { dshKind, dshTrigger } from '../src/sources/dsh.ts'
 import { SetupError } from '../src/setup.ts'
+import { MemoryPanelStore } from '../src/app/memory-panel.ts'
+import { ProfileMemory, memoryRequest } from '../src/app/profile-memory.ts'
+import { memoryProject } from '../src/app/session-memory.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
@@ -24,7 +27,9 @@ afterEach(() => {
 
 function serve(overrides: Partial<HttpHost> = {}, host = '127.0.0.1') {
   let handler: Handler = async () => {}
-  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } },
+    get: () => ({ browserPeer: { id: 'browser' }, admit: ({ headers }: { headers: Headers }) => headers.cookie
+      ? { peer: { id: headers.cookie === 'local' ? 'browser' : 'api' } } : { rejection: 401 } }) }
   const sources = new SourceRegistry(() => store.settings())
   sources.register(dshKind)
   const runtime: HttpHost = {
@@ -39,14 +44,48 @@ function serve(overrides: Partial<HttpHost> = {}, host = '127.0.0.1') {
     ...overrides,
   }
   registerHttp(ctx as never, runtime)
-  return async (method: string, path: string, headers: Headers = {}) => {
+  return async (method: string, path: string, headers: Headers = {}, body?: string) => {
     let status = 0, text = ''
     const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([, value]) => value !== undefined))
-    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() {} }
+    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(body) } }
     await handler(req, { writeHead: (code: number) => { status = code }, end: (data = '') => { text = data } })
     return { status, body: text ? JSON.parse(text) as Record<string, unknown> : {} }
   }
 }
+
+it('authenticates memory access, resolves registered projects and protects concurrent single-entry edits', async () => {
+  const ctx = { workspaceRegistry: { list: () => [{ id: 'here', path: directory }] } }
+  const memory = new ProfileMemory(store.db, fn => store.atomic(fn))
+  const owner = JSON.stringify(['local-web', 'test'])
+  const origin = memory.record(owner, 'router-1', 'm1', 'ticket-1', '2026-12-02')
+  store.triggers.save(dshTrigger({ sessionId: 'router-1', messageId: 'm1', text: '请记住这个约定', at: '2026-12-02T00:00:00.000Z' }))
+  for (const scope of ['personal', 'project'] as const) memory.apply(origin, memoryProject(directory),
+    memoryRequest.parse({ operation: 'save', origin: origin.seq, scope, dimension: 'report_style', value: scope }))
+  const call = serve({ memoryPanel: new MemoryPanelStore(store, ctx as never, 'test') })
+  const headers = { cookie: 'local', origin: 'http://127.0.0.1:3082', 'content-type': 'application/json' }
+  expect((await call('GET', 'memory')).status).toBe(401)
+  expect((await call('GET', 'memory', { cookie: 'other' })).status).toBe(403)
+  expect((await call('GET', 'memory?workspaceId=unknown', headers)).status).toBe(404)
+  expect((await call('GET', 'memory?session=other-user&message=m1', headers)).status).toBe(404)
+  expect((await call('GET', 'memory?workspaceId=here&session=router-1&message=m1', headers)).body).toMatchObject({ excerpt: '请记住这个约定' })
+  expect((await call('GET', 'memory', headers)).body.entries).toHaveLength(1)
+  const list = async () => (await call('GET', 'memory?workspaceId=here', headers)).body.entries as ReturnType<MemoryPanelStore['list']>['entries']
+  const initial = await list()
+  expect(initial.map(e => e.scope)).toEqual(['personal', 'project'])
+  expect(initial.map(e => e.effective)).toEqual([false, true])
+  expect(initial[1]?.sources[0]).toMatchObject({ session: 'router-1', message: 'm1' })
+  const change = { operation: 'correct', workspaceId: 'here', scope: 'project', dimension: 'report_style', condition: 'default', value: 'corrected', version: origin.seq }
+  expect((await call('POST', 'memory', { cookie: 'local' }, JSON.stringify(change))).status).toBe(403)
+  expect((await call('POST', 'memory', headers, JSON.stringify(change))).status).toBe(200)
+  expect((await call('POST', 'memory', headers, JSON.stringify(change))).status).toBe(409)
+  const corrected = (await list())[1]!
+  expect(corrected.value).toBe('corrected')
+  expect(corrected.sources[0]?.session).toMatch(/^memory-panel:/)
+  expect((await call('POST', 'memory', headers, JSON.stringify({ ...change, operation: 'forget', version: corrected.version }))).status).toBe(200)
+  expect((await list()).map(e => e.scope)).toEqual(['personal'])
+  expect((await list())[0]?.effective).toBe(false)
+  expect((await call('GET', 'memory', headers)).body.entries).toMatchObject([{ scope: 'personal', effective: true }])
+})
 
 it('serves only the 4 read-only Kanban GET routes and rejects mutation verbs or removed settings/sources routes with 404', async () => {
   const setupProblem = new SetupError('gitTooOld').problem

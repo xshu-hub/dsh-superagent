@@ -7,8 +7,11 @@ import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { HOME, initialLocation, remember, routeLabel, type Route } from './route.ts'
 import type { T } from './text.ts'
 import { TicketPage } from './ticket.tsx'
+import { MemoryPanel } from './memory-panel.tsx'
 
 export interface AppProps {
+  currentWorkspace?: string | null
+  workspaces?: readonly { workspaceId: string; path: string }[]
   t: T
   openSession: (sessionId: string) => Promise<void>
 }
@@ -43,10 +46,22 @@ function Glossary({ open, onClose }: { open: boolean; onClose: () => void }) {
   </Modal>
 }
 
-function Pages({ route }: { route: Route }) {
-  const { t } = usePanel()
+function Pages({ route, currentWorkspace, workspaces = [] }: { route: Route } & Pick<AppProps, 'currentWorkspace' | 'workspaces'>) {
+  const { t, back, openSession } = usePanel()
   const { state, error, reload } = usePanelData()
   const [glossary, setGlossary] = useState(false)
+  const [chosen, setChosen] = useState<string | null>(null)
+  const workspaceId = workspaces.find(w => w.workspaceId === chosen)?.workspaceId ?? currentWorkspace ?? null
+  if (route.page === 'memory') return <div className="dt-memory-shell">
+    <MemoryPanel key={workspaceId} workspaceId={workspaceId} language={t('lang') === 'zh' ? 'zh' : 'en'} onBack={back} openSession={openSession}
+      initialScope={chosen ? 'project' : 'personal'} workspacePicker={<label className="dt-memory-workspace"><Icon name="folder" size={15} />
+      <select aria-label={t('memoryWorkspace')} title={workspaces.find(w => w.workspaceId === workspaceId)?.path}
+        value={workspaceId ?? ''} onChange={e => setChosen(e.target.value || null)}>
+        <option value="" disabled>{t('memorySelect')}</option>
+        {workspaces.map(w => <option key={w.workspaceId} value={w.workspaceId} title={w.path}>{w.path.split(/[\\/]+/).filter(Boolean).slice(-2).join(' / ') || w.path}</option>)}
+      </select>
+      <Icon name="chevron-down" size={13} /></label>} />
+  </div>
 
   if (route.page === 'ticket') {
     return <div className="dt-page">
@@ -76,7 +91,7 @@ function Pages({ route }: { route: Route }) {
 }
 
 /** Root read-only task panel component managing route history and shared panel state. */
-export function App({ t, openSession }: AppProps) {
+export function App({ t, openSession, currentWorkspace, workspaces }: AppProps) {
   const [location, setLocation] = useState(initialLocation)
   useEffect(() => { remember(location) }, [location])
   const navigate = useCallback((route: Route, replace = false) => setLocation(current => ({
@@ -88,6 +103,6 @@ export function App({ t, openSession }: AppProps) {
     stack: current.stack.slice(0, -1),
   })), [])
   return <PanelProvider t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
-    <Pages route={location.route} />
+    <Pages key={currentWorkspace} route={location.route} currentWorkspace={currentWorkspace} workspaces={workspaces} />
   </PanelProvider>
 }

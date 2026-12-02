@@ -1,4 +1,7 @@
 /* Multica-aligned Kanban board, status/priority glyphs, cards, and floating IssuePeek; one rule per line. */
+.dt-memory-entry { color: var(--dsw-alias-label-primary); white-space: nowrap; background: transparent; font: inherit; font-size: 13px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 5px 9px; cursor: pointer; }
+.dt-memory-entry:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-memory-shell { height: 100%; overflow: auto; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1); }
 .dt-shell { box-sizing: border-box; height: 100%; display: flex; flex-direction: column; overflow: hidden; container-type: inline-size; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); }
 .dt-page { box-sizing: border-box; height: 100%; overflow: auto; scrollbar-gutter: stable; scroll-padding: 48px 0 72px; container-type: inline-size; padding: 24px clamp(20px, 3vw, 40px) 0; color: var(--dsw-alias-label-primary); }
 .dt-page > .dt-column { max-width: 1440px; margin: 0 auto; padding-bottom: 48px; display: flex; flex-direction: column; gap: 14px; }
