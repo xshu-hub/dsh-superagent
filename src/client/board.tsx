@@ -1,19 +1,17 @@
-/** Multica-aligned Kanban board: slim 48px view/filter bar, active-agents chip, 5 full-height columns, cards, and floating IssuePeek. */
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+/** 5-column Kanban board and single-pane collapsible IssuePeek drawer (zero secondary tabs). */
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, usePoll, type StateView, type TicketPageView, type TicketRow } from './api.ts'
-import { AgentAvatar, AgentAvatarStack, Button, Icon, PriorityIcon, ShimmerText, StateDot, StatusIcon, Tag,
-  type CardPriorityLevel, type IconName, type KanbanStatusKey } from './controls.tsx'
+import { AgentAvatar, Button, DisclosureRow, Icon, PriorityIcon, ShimmerText, StateDot, StatusIcon, Tag,
+  type CardPriorityLevel, type KanbanStatusKey } from './controls.tsx'
 import { displayStatusMark, reportDot } from './marks.ts'
+import type { MemoryEntry } from './memory-api.ts'
 import { usePanel } from './provider.tsx'
 import { ThreadChip } from './rows.tsx'
 import { actorName, formatDuration, formatTokens, reasonLabel, valueLabel, when } from './text.ts'
 import { Hint, KeyValues, LabelValue, LoadState, MarkdownLite, SessionButton, SetupMessage, StageMark, When } from './widgets.tsx'
 
 export type LaneKey = KanbanStatusKey
-type ScopeMode = 'all' | 'open' | 'agents'
-type AgentStateFilter = 'all' | 'running' | 'idle'
-export type InspectorTabId = 'summary' | 'changes' | 'tasks' | 'timeline'
-
+export type BoardFilter = 'all' | 'working' | 'blocked'
 export const LANES: readonly LaneKey[] = ['todo', 'in_progress', 'in_review', 'blocked', 'done']
 
 function shortModel(model: string | undefined): string {
@@ -310,10 +308,18 @@ export function TimelineFeed({ detail }: { detail: TicketPageView }) {
   </ol>
 }
 
-function IssuePeek({ ticket, onClose }: { ticket: TicketRow; onClose: () => void }) {
-  const { t, call, navigate } = usePanel()
-  const [tab, setTab] = useState<InspectorTabId>('summary')
+function IssuePeek({ ticket, appliedMemories, onOpenProjectMemory, onClose }: {
+  ticket: TicketRow
+  appliedMemories: readonly MemoryEntry[]
+  onOpenProjectMemory: () => void
+  onClose: () => void
+}) {
+  const { t, call } = usePanel()
   const { data: detail, error: detailError } = usePoll(() => call('GET tickets/:id', { id: ticket.id }), [ticket.id], 4000)
+  const [openSummary, setOpenSummary] = useState(true)
+  const [openChanges, setOpenChanges] = useState(true)
+  const [openTasks, setOpenTasks] = useState(() => ticket.background.runningJobs + ticket.background.runningSubagents > 0)
+  const [openTimeline, setOpenTimeline] = useState(false)
 
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -329,30 +335,13 @@ function IssuePeek({ ticket, onClose }: { ticket: TicketRow; onClose: () => void
   const priority = cardPriority(ticket)
   const seed = agentSeedOf(ticket)
   const modelLabel = shortModel(detail?.model ?? ticket.model) || t('workerAgent')
-  const changedCount = detail?.workspace.git?.changedFiles.length ?? 0
+  const git = detail?.workspace.git
+  const changedCount = git?.changedFiles.length ?? 0
   const tasksCount = (detail?.backgroundTasks.jobs.length ?? ticket.background.runningJobs)
     + (detail?.backgroundTasks.subagents.length ?? ticket.background.runningSubagents)
   const timelineCount = detail?.timeline.length ?? 0
   const titleText = ticket.title.trim() || `SA-${ticket.number}`
-
-  const tabs: readonly { id: InspectorTabId; icon: IconName; label: string; count?: number }[] = [
-    { id: 'summary', icon: 'board', label: t('inspectorTab.summary') },
-    { id: 'changes', icon: 'branch', label: t('inspectorTab.changes'), ...(changedCount > 0 ? { count: changedCount } : {}) },
-    { id: 'tasks', icon: 'cpu', label: t('inspectorTab.tasks'), ...(tasksCount > 0 ? { count: tasksCount } : {}) },
-    { id: 'timeline', icon: 'clock', label: t('inspectorTab.timeline'), ...(timelineCount > 0 ? { count: timelineCount } : {}) },
-  ]
-
-  const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    let next = index
-    if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length
-    else if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
-    else if (event.key === 'Home') next = 0
-    else if (event.key === 'End') next = tabs.length - 1
-    else return
-    event.preventDefault()
-    setTab(tabs[next]!.id)
-    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]').item(next)?.focus()
-  }
+  const appliedSummary = appliedMemories.slice(0, 2).map(m => m.value.slice(0, 22)).join(' · ')
 
   const renderDetailDependent = (render: (loaded: TicketPageView) => ReactNode) => {
     if (detail) return render(detail)
@@ -381,10 +370,6 @@ function IssuePeek({ ticket, onClose }: { ticket: TicketRow; onClose: () => void
           <AgentAvatar seed={seed} size={15} />
           <ShimmerText active>{t('workingNow')}</ShimmerText>
         </span>}
-        <button type="button" className="dt-icon-btn" aria-label={t('openFullTicket')} title={t('openFullTicket')}
-          onClick={() => navigate({ page: 'ticket', id: ticket.id })}>
-          <Icon name="maximize" size={14} />
-        </button>
         <button type="button" className="dt-icon-btn" aria-label={t('close')} title={t('close')} onClick={onClose}>
           <Icon name="close" size={14} />
         </button>
@@ -410,111 +395,120 @@ function IssuePeek({ ticket, onClose }: { ticket: TicketRow; onClose: () => void
         </span>
       </div>
 
-      {(ticket.routerSessionId || ticket.sessionId) && <div className="dt-peek-actions">
-        {ticket.routerSessionId && <SessionButton variant="outline" icon="message" sessionId={ticket.routerSessionId} label={t('openRouterChat')} />}
-        {ticket.sessionId && <SessionButton variant="outline" sessionId={ticket.sessionId} />}
+      {appliedSummary && <div className="dt-applied-strip">
+        <span className="dt-applied-text"><Icon name="memory" size={13} /><span>{t('peekAppliedMemory', { summary: appliedSummary })}</span></span>
+        <button type="button" className="dt-textlink" onClick={onOpenProjectMemory}>{t('peekViewProjectMemory')}</button>
       </div>}
 
-      <div className="dt-inspector-tabs" role="tablist">
-        {tabs.map((item, index) => <button key={item.id} type="button" role="tab" className="dt-inspector-tab"
-          aria-label={item.label} aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1}
-          onClick={() => setTab(item.id)} onKeyDown={event => onTabKeyDown(event, index)}>
-          <Icon name={item.icon} size={13} />
-          <span>{item.label}</span>
-          {item.count !== undefined && <span className="dt-tab-badge">{item.count}</span>}
-        </button>)}
-      </div>
+      {ticket.routerAvailability && ticket.routerAvailability !== 'active' && <p className="dt-banner">{t(ticket.routerAvailability)}</p>}
 
-      <div className="dt-inspector-body">
-        {tab === 'summary' && <div className="dt-inspector-stack">
-          {detailError && <LoadState error={detailError} loading={false} />}
-          {ticket.routerAvailability && ticket.routerAvailability !== 'active' && <p className="dt-banner">{t(ticket.routerAvailability)}</p>}
-        {ticket.attention && <div className="dt-banner">
-            <span className="dt-banner-label">{t('attentionPrefix')}</span>
-            <MarkdownLite text={ticket.attention.question} />
-            {ticket.answerSession &&
-              <SessionButton variant="outline" icon="message" sessionId={ticket.answerSession} label={t('answerInRouter')} />}
-          </div>}
-          {ticket.note?.error && <p className="dt-banner dt-danger dt-mono">{ticket.note.text}</p>}
-          {detail && <TelemetryCard detail={detail} />}
-          {(detail?.originPrompt || ticket.originPreview) && <div className="dt-peek-section">
-            <div className="dt-peek-label">{t('originPromptTitle')}</div>
-            <MarkdownLite text={detail?.originPrompt || ticket.originPreview} />
-          </div>}
-          <div className="dt-peek-section">
-            <div className="dt-peek-label">{t('peekSummary')}</div>
-            {ticket.summary ? <MarkdownLite text={ticket.summary} /> : <Hint>{t('peekNoSummary')}</Hint>}
+      {ticket.attention ? <div className="dt-banner dt-peek-action-card">
+        <div>
+          <span className="dt-banner-label">{t('attentionPrefix')}</span>
+          <MarkdownLite text={ticket.attention.question} />
+        </div>
+        <div className="dt-peek-actions">
+          {(ticket.answerSession || ticket.routerSessionId) && <SessionButton variant="primary" icon="message"
+            sessionId={ticket.answerSession ?? ticket.routerSessionId!} label={t('answerInRouter')} />}
+          {ticket.sessionId && <SessionButton variant="ghost" sessionId={ticket.sessionId} label={t('openWorkerScene')} />}
+        </div>
+      </div> : (ticket.routerSessionId || ticket.sessionId) && <div className="dt-peek-actions">
+        {ticket.routerSessionId && <SessionButton variant="primary" icon="message" sessionId={ticket.routerSessionId} label={t('openRouterChat')} />}
+        {ticket.sessionId && <SessionButton variant="ghost" sessionId={ticket.sessionId} label={t('openWorkerScene')} />}
+      </div>}
+
+      {ticket.note?.error && <p className="dt-banner dt-danger dt-mono">{ticket.note.text}</p>}
+
+      <div className="dt-peek-disclosures">
+        <DisclosureRow icon={<Icon name="board" size={14} />} title={t('peekSummarySection')} open={openSummary}
+          onToggle={() => setOpenSummary(open => !open)}>
+          <div className="dt-disclosure-body">
+            {detailError && <LoadState error={detailError} loading={false} />}
+            {detail && <TelemetryCard detail={detail} />}
+            {(detail?.originPrompt || ticket.originPreview) && <div className="dt-peek-section">
+              <div className="dt-peek-label">{t('originPromptTitle')}</div>
+              <MarkdownLite text={detail?.originPrompt || ticket.originPreview} />
+            </div>}
+            <div className="dt-peek-section">
+              <div className="dt-peek-label">{t('peekSummary')}</div>
+              {ticket.summary ? <MarkdownLite text={ticket.summary} /> : <Hint>{t('peekNoSummary')}</Hint>}
+            </div>
+            <div className="dt-row-meta">
+              <LabelValue label={t('ticketUpdatedLabel')} value={when(ticket.updatedAt, t('lang'))} />
+              {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
+            </div>
+            {ticket.threads.length > 0 && <div className="dt-peek-chips">
+              {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
+            </div>}
           </div>
-          <div className="dt-row-meta">
-            <LabelValue label={t('ticketUpdatedLabel')} value={when(ticket.updatedAt, t('lang'))} />
-            {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
-          </div>
-          {ticket.threads.length > 0 && <div className="dt-peek-chips">
-            {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
-          </div>}
-        </div>}
-        {tab === 'changes' && renderDetailDependent(loaded => <WorkspaceChangesSection detail={loaded} />)}
-        {tab === 'tasks' && renderDetailDependent(loaded => <BackgroundTasksSection detail={loaded} />)}
-        {tab === 'timeline' && renderDetailDependent(loaded => <TimelineFeed detail={loaded} />)}
+        </DisclosureRow>
+
+        <DisclosureRow icon={<Icon name="branch" size={14} />}
+          title={changedCount > 0 ? `${t('peekChangesSection')} (${changedCount})` : t('peekChangesSection')}
+          open={openChanges} onToggle={() => setOpenChanges(open => !open)}
+          collapsedContent={git && (git.additions > 0 || git.deletions > 0) ? <span className="dt-diff-stat">
+            <span className="dt-diff-add">+{git.additions}</span>
+            <span className="dt-diff-del">-{git.deletions}</span>
+          </span> : undefined}>
+          <div className="dt-disclosure-body">{renderDetailDependent(loaded => <WorkspaceChangesSection detail={loaded} />)}</div>
+        </DisclosureRow>
+
+        <DisclosureRow icon={<Icon name="cpu" size={14} />}
+          title={tasksCount > 0 ? `${t('peekTasksSection')} (${tasksCount})` : t('peekTasksSection')}
+          open={openTasks} onToggle={() => setOpenTasks(open => !open)}>
+          <div className="dt-disclosure-body">{renderDetailDependent(loaded => <BackgroundTasksSection detail={loaded} />)}</div>
+        </DisclosureRow>
+
+        <DisclosureRow icon={<Icon name="clock" size={14} />}
+          title={timelineCount > 0 ? `${t('peekTimelineSection')} (${timelineCount})` : t('peekTimelineSection')}
+          open={openTimeline} onToggle={() => setOpenTimeline(open => !open)}>
+          <div className="dt-disclosure-body">{renderDetailDependent(loaded => <TimelineFeed detail={loaded} />)}</div>
+        </DisclosureRow>
       </div>
     </div>
   </aside>
 }
 
-export function TaskWorkbench({ state, onOpenGlossary }: { state: StateView; onOpenGlossary: () => void }) {
-  const { t, call, navigate } = usePanel()
-  const [scope, setScope] = useState<ScopeMode>('all')
-  const [scopeOpen, setScopeOpen] = useState(false)
-  const [filterOpen, setFilterOpen] = useState(false)
-  const [statusFilters, setStatusFilters] = useState<LaneKey[]>([])
-  const [agentStateFilter, setAgentStateFilter] = useState<AgentStateFilter>('all')
+export function TaskWorkbench({
+  state,
+  items,
+  loaded,
+  error,
+  reload,
+  filter,
+  search,
+  onResetFilters,
+  appliedMemories,
+  onOpenProjectMemory,
+}: {
+  state: StateView
+  items: readonly TicketRow[]
+  loaded: boolean
+  error: Error | undefined
+  reload: () => Promise<void>
+  filter: BoardFilter
+  search: string
+  onResetFilters: () => void
+  appliedMemories: readonly MemoryEntry[]
+  onOpenProjectMemory: () => void
+}) {
+  const { t } = usePanel()
   const [peekId, setPeekId] = useState<string | null>(null)
   const peekOpener = useRef<HTMLElement | null>(null)
-  const scopeRef = useRef<HTMLDivElement>(null)
-  const filterRef = useRef<HTMLDivElement>(null)
 
-  const { data, error, reload } = usePoll(() => call('GET tickets', { query: { state: 'all', limit: 500 } }), [])
-  const allItems = useMemo(() => data?.items ?? [], [data])
-
-  // Close scope menu or filter popover on outside click or Escape.
-  useEffect(() => {
-    if (!scopeOpen && !filterOpen) return
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node
-      if (scopeOpen && !scopeRef.current?.contains(target)) setScopeOpen(false)
-      if (filterOpen && !filterRef.current?.contains(target)) setFilterOpen(false)
-    }
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setScopeOpen(false)
-        setFilterOpen(false)
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return items.filter(item => {
+      if (filter === 'working' && !item.activity.spinning) return false
+      if (filter === 'blocked' && item.lane !== 'blocked') return false
+      if (q) {
+        const hay = [`sa-${item.number}`, item.id, item.title, item.worktreeName, item.summary, item.originPreview]
+          .filter(Boolean).join(' ').toLowerCase()
+        if (!hay.includes(q)) return false
       }
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [scopeOpen, filterOpen])
-
-  const workingTickets = useMemo(() => allItems.filter(item => item.activity.spinning), [allItems])
-  const workingSeeds = useMemo(() => workingTickets.map(agentSeedOf), [workingTickets])
-
-  const countsByLane = useMemo(() => {
-    const map: Record<LaneKey, number> = { todo: 0, in_progress: 0, in_review: 0, blocked: 0, done: 0 }
-    for (const item of allItems) map[item.lane] = (map[item.lane] ?? 0) + 1
-    return map
-  }, [allItems])
-
-  const filteredItems = useMemo(() => allItems.filter(item => {
-    if (scope === 'open' && item.lane === 'done') return false
-    if (scope === 'agents' && !item.activity.spinning) return false
-    if (statusFilters.length > 0 && !statusFilters.includes(item.lane)) return false
-    if (agentStateFilter === 'running' && !item.activity.spinning) return false
-    if (agentStateFilter === 'idle' && item.activity.spinning) return false
-    return true
-  }), [allItems, scope, statusFilters, agentStateFilter])
+      return true
+    })
+  }, [items, filter, search])
 
   const byLane = useMemo(() => {
     const map: Record<LaneKey, TicketRow[]> = { todo: [], in_progress: [], in_review: [], blocked: [], done: [] }
@@ -523,9 +517,8 @@ export function TaskWorkbench({ state, onOpenGlossary }: { state: StateView; onO
   }, [filteredItems])
 
   const orderedVisible = useMemo(() => LANES.flatMap(lane => byLane[lane]), [byLane])
-  const activePeek = useMemo(() => peekId ? allItems.find(item => item.id === peekId) : undefined, [allItems, peekId])
+  const activePeek = useMemo(() => peekId ? items.find(item => item.id === peekId) : undefined, [items, peekId])
 
-  // J / K keyboard stepping across visible Kanban cards while IssuePeek is open (Multica issue-peek parity).
   useEffect(() => {
     if (!peekId || !orderedVisible.length) return
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
@@ -556,136 +549,21 @@ export function TaskWorkbench({ state, onOpenGlossary }: { state: StateView; onO
     queueMicrotask(() => opener?.focus())
   }, [])
 
-  const toggleStatusFilter = (lane: LaneKey) => {
-    setStatusFilters(current => current.includes(lane) ? current.filter(item => item !== lane) : [...current, lane])
-  }
-
-  const resetFilters = () => {
-    setScope('all')
-    setStatusFilters([])
-    setAgentStateFilter('all')
-  }
-
-  const activeFilterCount = (statusFilters.length > 0 ? 1 : 0) + (agentStateFilter !== 'all' ? 1 : 0)
-  const hasAnyConstraint = scope !== 'all' || activeFilterCount > 0
-  const visibleLanes = statusFilters.length > 0 ? LANES.filter(lane => statusFilters.includes(lane)) : LANES
-  const scopeLabel = t(scope === 'all' ? 'allIssues' : scope === 'open' ? 'openIssues' : 'myAgentsWork')
+  const hasFilter = filter !== 'all' || Boolean(search.trim())
 
   return <div className="dt-workbench">
-    <div className="dt-board-bar">
-      <div className="dt-bar-left">
-        <div ref={scopeRef} className="dt-pop-anchor">
-          <button type="button" className="dt-scope-btn" aria-haspopup="menu" aria-expanded={scopeOpen}
-            onClick={() => { setScopeOpen(open => !open); setFilterOpen(false) }}>
-            <Icon name="list-todo" size={16} />
-            <span className="dt-scope-label">{scopeLabel}</span>
-            <Icon name="chevron-down" size={12} />
-          </button>
-          {scopeOpen && <div className="dt-menu" role="menu">
-            {([
-              ['all', t('allIssues'), allItems.length],
-              ['open', t('openIssues'), allItems.filter(item => item.lane !== 'done').length],
-              ['agents', t('myAgentsWork'), workingTickets.length],
-            ] as const).map(([key, label, count]) => <button key={key} type="button" role="menuitemradio"
-              aria-checked={scope === key} className="dt-menu-item"
-              onClick={() => { setScope(key); setScopeOpen(false) }}>
-              <span className="dt-menu-check">{scope === key && <Icon name="check" size={13} />}</span>
-              <span className="dt-menu-text">{label}</span>
-              <span className="dt-menu-count">{count}</span>
-            </button>)}
-          </div>}
-        </div>
-
-        <div ref={filterRef} className="dt-pop-anchor">
-          <button type="button" className="dt-icon-btn" aria-label={t('filterTooltip')} title={t('filterTooltip')}
-            aria-haspopup="dialog" aria-expanded={filterOpen} data-active={activeFilterCount > 0 || undefined}
-            onClick={() => { setFilterOpen(open => !open); setScopeOpen(false) }}>
-            <Icon name="filter" size={15} />
-            {activeFilterCount > 0 && <span className="dt-filter-badge">{activeFilterCount}</span>}
-          </button>
-          {filterOpen && <div className="dt-filter-pop" role="region" aria-label={t('filterTooltip')}>
-            <div className="dt-filter-group">
-              <div className="dt-filter-heading">{t('filterStatus')}</div>
-              {LANES.map(lane => {
-                const checked = statusFilters.includes(lane)
-                return <button key={lane} type="button" role="checkbox" aria-checked={checked} className="dt-menu-item"
-                  onClick={() => toggleStatusFilter(lane)}>
-                  <span className="dt-menu-check">{checked && <Icon name="check" size={13} />}</span>
-                  <StatusIcon status={lane} size={13} />
-                  <span className="dt-menu-text">{t(`lane.${lane}`)}</span>
-                  <span className="dt-menu-count">{countsByLane[lane]}</span>
-                </button>
-              })}
-            </div>
-            <div className="dt-filter-group">
-              <div className="dt-filter-heading">{t('filterAgentState')}</div>
-              {([
-                ['running', t('filterAgentRunning'), workingTickets.length],
-                ['idle', t('filterAgentIdle'), allItems.length - workingTickets.length],
-              ] as const).map(([value, label, count]) => {
-                const checked = agentStateFilter === value
-                return <button key={value} type="button" role="checkbox" aria-checked={checked} className="dt-menu-item"
-                  onClick={() => setAgentStateFilter(current => current === value ? 'all' : value)}>
-                  <span className="dt-menu-check">{checked && <Icon name="check" size={13} />}</span>
-                  <span className="dt-menu-text">{label}</span>
-                  <span className="dt-menu-count">{count}</span>
-                </button>
-              })}
-            </div>
-            {hasAnyConstraint && <div className="dt-filter-foot">
-              <button type="button" className="dt-filter-reset" onClick={() => { resetFilters(); setFilterOpen(false) }}>
-                {t('filterReset')}
-              </button>
-            </div>}
-          </div>}
-        </div>
-
-        {activeFilterCount > 0 && <div className="dt-active-chips">
-          {statusFilters.length > 0 && <span className="dt-filter-chip">
-            <span>{t('filterChipIs', { field: t('filterStatus'), value: statusFilters.map(lane => t(`lane.${lane}`)).join('、') })}</span>
-            <button type="button" className="dt-chip-x" aria-label={t('filterChipRemove', { name: t('filterStatus') })}
-              onClick={() => setStatusFilters([])}><Icon name="close" size={11} /></button>
-          </span>}
-          {agentStateFilter !== 'all' && <span className="dt-filter-chip">
-            <span>{t('filterChipIs', {
-              field: t('filterAgentState'),
-              value: t(agentStateFilter === 'running' ? 'filterAgentRunning' : 'filterAgentIdle'),
-            })}</span>
-            <button type="button" className="dt-chip-x" aria-label={t('filterChipRemove', { name: t('filterAgentState') })}
-              onClick={() => setAgentStateFilter('all')}><Icon name="close" size={11} /></button>
-          </span>}
-          <button type="button" className="dt-chip-clear" onClick={resetFilters}>{t('filterClear')}</button>
-        </div>}
-      </div>
-
-      <div className="dt-bar-right">
-        <button type="button" className="dt-memory-entry" onClick={() => navigate({ page: 'memory' })}>{t('memoryPanel')}</button>
-        {workingTickets.length > 0 && <button type="button" className="dt-working-chip"
-          data-active={scope === 'agents' || undefined}
-          title={t('activeAgentsBadge', { count: workingTickets.length })}
-          onClick={() => setScope(current => current === 'agents' ? 'all' : 'agents')}>
-          <AgentAvatarStack seeds={workingSeeds} size={18} max={3} />
-          <span className="dt-working-chip-count">{workingTickets.length}</span>
-        </button>}
-        <button type="button" className="dt-icon-btn" aria-label={t('glossary')} title={t('glossary')}
-          aria-haspopup="dialog" onClick={onOpenGlossary}>
-          <Icon name="question" size={15} />
-        </button>
-      </div>
-    </div>
-
     {state.setup.problem && <div className="dt-setup-strip" role="status">
       <Icon name="alert" size={14} />
       <span><SetupMessage problem={state.setup.problem} lead /></span>
     </div>}
 
-    {error && data && <div className="dt-error-strip" role="alert">
+    {error && loaded && <div className="dt-error-strip" role="alert">
       <Icon name="alert" size={14} />
       <span>{error.message}</span>
     </div>}
 
     <main id="dt-page" className="dt-board-viewport">
-      {!data ? (
+      {!loaded ? (
         <div className="dt-board-state">
           {error ? <>
             <Icon name="alert" size={20} />
@@ -694,29 +572,30 @@ export function TaskWorkbench({ state, onOpenGlossary }: { state: StateView; onO
           </> : <p className="dt-hint">{t('loading')}</p>}
         </div>
       ) : <>
-        {hasAnyConstraint && filteredItems.length === 0 && allItems.length > 0 && <div className="dt-filter-empty-bar">
+        {hasFilter && filteredItems.length === 0 && <div className="dt-filter-empty-bar">
           <span>{t('filterEmpty')}</span>
-          <button type="button" className="dt-chip-clear" onClick={resetFilters}>{t('filterReset')}</button>
+          <button type="button" className="dt-chip-clear" onClick={onResetFilters}>{t('filterReset')}</button>
         </div>}
         <div className="dt-board">
-          {visibleLanes.map(lane => {
-            const items = byLane[lane]
+          {LANES.map(lane => {
+            const laneItems = byLane[lane]
             return <section key={lane} className="dt-col" data-col={lane} aria-label={t(`lane.${lane}`)}>
               <div className="dt-col-head">
                 <div className="dt-col-heading">
                   <StatusIcon status={lane} size={13} />
                   <h2 className="dt-col-title">{t(`lane.${lane}`)}</h2>
-                  <span className="dt-col-count">{items.length}</span>
+                  <span className="dt-col-count">{laneItems.length}</span>
                 </div>
               </div>
               <div className="dt-col-body">
-                {items.map(ticket => <BoardCard key={ticket.id} ticket={ticket}
+                {laneItems.map(ticket => <BoardCard key={ticket.id} ticket={ticket}
                   selected={activePeek?.id === ticket.id} onSelect={togglePeek} />)}
               </div>
             </section>
           })}
         </div>
-        {activePeek && <IssuePeek ticket={activePeek} onClose={closePeek} />}
+        {activePeek && <IssuePeek key={activePeek.id} ticket={activePeek} appliedMemories={appliedMemories}
+          onOpenProjectMemory={onOpenProjectMemory} onClose={closePeek} />}
       </>}
     </main>
   </div>

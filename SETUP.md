@@ -40,6 +40,6 @@ Settings and prompts are built-in and non-configurable by end users; no interact
 
 Verify `GET /orchestrator/api/state` reports `setup.problem: null`. Then send one message, under 300 words:
 
-- The Web URL, how to select **Superagent Router** in the chat preset selector to start a task, and that **Superagent** in the left sidebar opens the read-only 4-column Ticket Kanban board.
+- The Web URL, how to select **Superagent Router** in the chat preset selector to start a task, and that **Superagent** in the left sidebar opens the single-layer 3-Tab panel (5-column Task Board, Project Memory, Personal Profile).
 - Three rules for the operator, from the Responsibility section of `docs/000-philosophy.md`: keep requests clear, let Router delegate instead of micromanaging, and review deliverables honestly.
 - Where to read more: the numbered documents in `docs/`, in order.

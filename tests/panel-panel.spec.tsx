@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Pure Kanban chrome, route persistence, glossary dialog, and host-down / HTTP 500 / 404 exception recovery.
+// Single-layer 3-Tab shell, tab persistence, glossary dialog, and host-down / HTTP 500 / 404 exception recovery.
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, click, text, find } from './fixtures/panel.tsx'
@@ -7,12 +7,15 @@ import { server } from './fixtures/panel-server.ts'
 
 usePanel()
 
-it('renders a pure Kanban board without top title, search box, concurrency cap, or list view switcher', async () => {
+it('renders a slim 48px single-layer 3-Tab header without top brand heading or fake launch button', async () => {
   await mount()
   expect(document.querySelector('h1')).toBeNull()
-  expect(document.querySelector('input[type="search"]')).toBeNull()
   expect(text()).not.toContain('0 / 3')
-  expect(text()).not.toContain('列表')
+  expect(all('[role="tab"]').map(tab => tab.textContent?.replace(/\d+$/, '').trim())).toEqual([
+    zh.tabBoard,
+    zh.tabProjectMemory,
+    zh.tabPersonalProfile,
+  ])
   expect(all('.dt-col').map(col => col.querySelector('.dt-col-title')?.textContent)).toEqual([
     zh['lane.todo'],
     zh['lane.in_progress'],
@@ -22,19 +25,23 @@ it('renders a pure Kanban board without top title, search box, concurrency cap, 
   ])
 })
 
-it('expands a peeked card to the full Ticket detail page and restores that route after a remount', async () => {
+it('persists the active primary Tab across remounts without secondary back buttons', async () => {
   await mount()
-  await click(find(zh.peekTicket.replace('{title}', '修复回归')))
-  await settle()
-  await click(zh.openFullTicket)
-  expect(document.querySelector('.dt-page-title h2')?.textContent).toContain('修复回归')
+  const projectTab = all('[role="tab"]')[1]!
+  await click(projectTab)
+  expect(projectTab.getAttribute('aria-selected')).toBe('true')
   await remount()
-  expect(document.querySelector('.dt-page-title h2')?.textContent).toContain('修复回归')
+  expect(all('[role="tab"]')[1]?.getAttribute('aria-selected')).toBe('true')
+  const personalTab = all('[role="tab"]')[2]!
+  await click(personalTab)
+  expect(document.querySelector('.dt-repo-select')).toBeNull()
+  await remount()
+  expect(all('[role="tab"]')[2]?.getAttribute('aria-selected')).toBe('true')
 })
 
 it('shows domain terms in the interface language only and lists both languages in the (?) glossary modal', async () => {
   await mount(en)
-  expect(all('[role="tab"]')).toHaveLength(0)
+  expect(all('[role="tab"]')).toHaveLength(3)
   await click('Glossary')
   const dialog = document.querySelector('[role="dialog"]')!
   const row = [...dialog.querySelectorAll('tr')].find(item => item.textContent?.startsWith('Ticket'))!
@@ -73,8 +80,10 @@ it('handles missing 404 Ticket detail inside IssuePeek gracefully without unmoun
   await mount()
   await click(find(zh.peekTicket.replace('{title}', '修复回归')))
   await settle()
-  expect(document.querySelector('aside.dt-peek')).not.toBeNull()
-  await click(find(zh['inspectorTab.changes'], '[role="tab"]'))
-  expect(document.querySelector('aside.dt-peek')?.textContent).toContain(zh.ticketNotFound)
+  const peek = document.querySelector('aside.dt-peek')!
+  expect(peek).not.toBeNull()
+  // No secondary tabs inside IssuePeek; only the 3 top-level primary tabs exist.
+  expect(all('[role="tab"]')).toHaveLength(3)
+  expect(peek.textContent).toContain(zh.ticketNotFound)
   expect(all('.dt-col')).toHaveLength(5)
 })

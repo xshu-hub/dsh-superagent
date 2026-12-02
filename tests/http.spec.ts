@@ -87,6 +87,53 @@ it('authenticates memory access, resolves registered projects and protects concu
   expect((await call('GET', 'memory', headers)).body.entries).toMatchObject([{ scope: 'personal', effective: true }])
 })
 
+it('creates rules without clobbering defaults, pauses and resumes learning, and filters worker directories from memory workspaces', async () => {
+  const workerDir = join(directory, 'worker-t1')
+  const projectDir = join(directory, 'app-repo')
+  const at = '2026-12-02T00:00:00.000Z'
+  store.tickets.save({
+    id: 't1', title: 'work', decisionId: 'd1', channels: [], undelivered: [], createdAt: at, updatedAt: at,
+    mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed' }, actor: { source: 'dsh', id: 'local' }, scope: '' },
+    origin: { triggerId: 'tr1', triggerIds: ['tr1'] }, assignments: [], inputs: [],
+    execution: { name: 'worker-t1', assignment: 'a1', directory: workerDir, target: { id: 'app', path: projectDir } },
+  })
+  const fs = await import('node:fs')
+  fs.mkdirSync(workerDir, { recursive: true })
+  fs.mkdirSync(projectDir, { recursive: true })
+  const ctx = { workspaceRegistry: { list: () => [{ id: 'app', path: projectDir }, { id: 'wt', path: workerDir }] } }
+  const call = serve({ memoryPanel: new MemoryPanelStore(store, ctx as never, 'test') })
+  const headers = { cookie: 'local', origin: 'http://127.0.0.1:3082', 'content-type': 'application/json' }
+  const initial = await call('GET', 'memory?workspaceId=app', headers)
+  expect(initial.status).toBe(200)
+  expect(initial.body.workspaces).toEqual([{ workspaceId: 'app', path: projectDir }])
+  expect((await call('GET', 'memory?workspaceId=wt', headers)).status).toBe(404)
+
+  // Quick-add two rules without condition: neither overwrites the other.
+  expect((await call('POST', 'memory', headers, JSON.stringify({
+    operation: 'create', workspaceId: 'app', scope: 'project', value: 'Run npm run check before shipping',
+  }))).status).toBe(200)
+  expect((await call('POST', 'memory', headers, JSON.stringify({
+    operation: 'create', workspaceId: 'app', scope: 'project', value: 'Keep panel CSS one rule per line',
+  }))).status).toBe(200)
+  // Explicit duplicate condition returns 409 instead of silently overwriting.
+  expect((await call('POST', 'memory', headers, JSON.stringify({
+    operation: 'create', workspaceId: 'app', scope: 'project', dimension: 'report_style', condition: 'review', value: 'Brief',
+  }))).status).toBe(200)
+  expect((await call('POST', 'memory', headers, JSON.stringify({
+    operation: 'create', workspaceId: 'app', scope: 'project', dimension: 'report_style', condition: 'review', value: 'Long',
+  }))).status).toBe(409)
+  const afterCreate = (await call('GET', 'memory?workspaceId=app', headers)).body.entries as ReturnType<MemoryPanelStore['list']>['entries']
+  expect(afterCreate.filter(e => e.scope === 'project')).toHaveLength(3)
+
+  // Pause & resume learned dimensions from the panel.
+  expect((await call('POST', 'memory', headers, JSON.stringify({ operation: 'pause', workspaceId: 'app', scope: 'project' }))).status).toBe(200)
+  const paused = (await call('GET', 'memory?workspaceId=app', headers)).body.entries as ReturnType<MemoryPanelStore['list']>['entries']
+  expect(paused.filter(e => e.scope === 'project' && e.basis === 'paused')).toHaveLength(3)
+  expect((await call('POST', 'memory', headers, JSON.stringify({ operation: 'resume', workspaceId: 'app', scope: 'project' }))).status).toBe(200)
+  const resumed = (await call('GET', 'memory?workspaceId=app', headers)).body.entries as ReturnType<MemoryPanelStore['list']>['entries']
+  expect(resumed.filter(e => e.scope === 'project' && e.basis === 'paused')).toHaveLength(0)
+})
+
 it('serves only the 4 read-only Kanban GET routes and rejects mutation verbs or removed settings/sources routes with 404', async () => {
   const setupProblem = new SetupError('gitTooOld').problem
   const call = serve({ setupProblem })

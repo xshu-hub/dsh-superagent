@@ -1,13 +1,14 @@
-/** Root read-only Kanban shell: full-height Multica-style Board workspace, Glossary modal, and Ticket detail route. */
-import { useCallback, useEffect, useState } from 'react'
-import { TaskWorkbench } from './board.tsx'
-import { Button, Dot, Icon, Modal } from './controls.tsx'
+/** Root single-layer 3-Tab shell: slim 48px bar (`Task Board` | `Project Memory` | `Personal Profile`), Glossary modal, and views. */
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { usePoll } from './api.ts'
+import { TaskWorkbench, type BoardFilter } from './board.tsx'
+import { Button, Dot, Icon, Modal, type IconName } from './controls.tsx'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
-import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
-import { HOME, initialLocation, remember, routeLabel, type Route } from './route.ts'
-import type { T } from './text.ts'
-import { TicketPage } from './ticket.tsx'
+import { loadMemories, MemoryApiError, type MemoryEntry, type MemoryWorkspace } from './memory-api.ts'
 import { MemoryPanel } from './memory-panel.tsx'
+import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
+import { HOME, initialLocation, remember, routeLabel, type PrimaryTab, type Route } from './route.ts'
+import type { T } from './text.ts'
 
 export interface AppProps {
   currentWorkspace?: string | null
@@ -47,50 +48,169 @@ function Glossary({ open, onClose }: { open: boolean; onClose: () => void }) {
 }
 
 function Pages({ route, currentWorkspace, workspaces = [] }: { route: Route } & Pick<AppProps, 'currentWorkspace' | 'workspaces'>) {
-  const { t, back, openSession } = usePanel()
+  const { t, call, navigate } = usePanel()
   const { state, error, reload } = usePanelData()
   const [glossary, setGlossary] = useState(false)
-  const [chosen, setChosen] = useState<string | null>(null)
-  const workspaceId = workspaces.find(w => w.workspaceId === chosen)?.workspaceId ?? currentWorkspace ?? null
-  if (route.page === 'memory') return <div className="dt-memory-shell">
-    <MemoryPanel key={workspaceId} workspaceId={workspaceId} language={t('lang') === 'zh' ? 'zh' : 'en'} onBack={back} openSession={openSession}
-      initialScope={chosen ? 'project' : 'personal'} workspacePicker={<label className="dt-memory-workspace"><Icon name="folder" size={15} />
-      <select aria-label={t('memoryWorkspace')} title={workspaces.find(w => w.workspaceId === workspaceId)?.path}
-        value={workspaceId ?? ''} onChange={e => setChosen(e.target.value || null)}>
-        <option value="" disabled>{t('memorySelect')}</option>
-        {workspaces.map(w => <option key={w.workspaceId} value={w.workspaceId} title={w.path}>{w.path.split(/[\\/]+/).filter(Boolean).slice(-2).join(' / ') || w.path}</option>)}
-      </select>
-      <Icon name="chevron-down" size={13} /></label>} />
-  </div>
+  const [boardFilter, setBoardFilter] = useState<BoardFilter>('all')
+  const [boardSearch, setBoardSearch] = useState('')
+  const [chosenWorkspace, setChosenWorkspace] = useState<string | null>(null)
 
-  if (route.page === 'ticket') {
-    return <div className="dt-page">
-      <div className="dt-column">
-        {error && <p className="dt-error" role="status">{error.message}</p>}
-        <main id="dt-page" className="dt-main"><TicketPage key={route.id} id={route.id} /></main>
-      </div>
-      <Glossary open={glossary} onClose={() => setGlossary(false)} />
-    </div>
+  const { data: ticketPage, error: ticketsError, reload: reloadTickets } = usePoll(
+    () => call('GET tickets', { query: { state: 'all', limit: 500 } }),
+    [],
+  )
+  const allItems = useMemo(() => ticketPage?.items ?? [], [ticketPage])
+  const workingCount = useMemo(() => allItems.filter(item => item.activity.spinning).length, [allItems])
+  const blockedCount = useMemo(() => allItems.filter(item => item.lane === 'blocked').length, [allItems])
+
+  const [memEntries, setMemEntries] = useState<MemoryEntry[]>([])
+  const [memProjectPath, setMemProjectPath] = useState<string | null>(null)
+  const [memWorkspaces, setMemWorkspaces] = useState<MemoryWorkspace[]>([])
+  const [memLoading, setMemLoading] = useState(true)
+  const [memError, setMemError] = useState<Error | null>(null)
+  const memAbort = useRef<AbortController | null>(null)
+
+  const workerDirs = useMemo(() => new Set(allItems.map(item => item.directory).filter(Boolean)), [allItems])
+  const cleanWorkspaces = useMemo<readonly MemoryWorkspace[]>(() => {
+    if (memWorkspaces.length > 0) return memWorkspaces
+    return workspaces.filter(w => !workerDirs.has(w.path))
+  }, [memWorkspaces, workspaces, workerDirs])
+
+  const activeWorkspaceId = useMemo(() => {
+    if (chosenWorkspace && (!cleanWorkspaces.length || cleanWorkspaces.some(w => w.workspaceId === chosenWorkspace))) return chosenWorkspace
+    if (currentWorkspace && (!cleanWorkspaces.length || cleanWorkspaces.some(w => w.workspaceId === currentWorkspace))) return currentWorkspace
+    return cleanWorkspaces[0]?.workspaceId ?? currentWorkspace ?? null
+  }, [chosenWorkspace, currentWorkspace, cleanWorkspaces])
+
+  const reloadMemories = useCallback(async () => {
+    memAbort.current?.abort()
+    const controller = new AbortController()
+    memAbort.current = controller
+    setMemLoading(true)
+    setMemError(null)
+    try {
+      const snapshot = await loadMemories(activeWorkspaceId, controller.signal)
+      if (controller.signal.aborted) return
+      setMemEntries(snapshot.entries)
+      setMemProjectPath(snapshot.project)
+      if (Array.isArray(snapshot.workspaces)) setMemWorkspaces(snapshot.workspaces)
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return
+      // Silently tolerate 404 when running against minimal mock servers without /memory, otherwise surface in memory tabs.
+      if (err instanceof MemoryApiError && err.status === 404 && !activeWorkspaceId) {
+        setMemEntries([])
+        setMemError(null)
+      } else {
+        setMemError(err instanceof Error ? err : new Error(String(err)))
+      }
+    } finally {
+      if (!controller.signal.aborted) setMemLoading(false)
+    }
+  }, [activeWorkspaceId])
+
+  useEffect(() => {
+    void reloadMemories()
+    return () => { memAbort.current?.abort() }
+  }, [reloadMemories])
+
+  const projectCount = useMemo(
+    () => memEntries.filter(entry => entry.scope === 'project' && entry.basis !== 'paused').length,
+    [memEntries],
+  )
+  const personalCount = useMemo(
+    () => memEntries.filter(entry => entry.scope === 'personal' && entry.basis !== 'paused').length,
+    [memEntries],
+  )
+  const appliedMemories = useMemo(
+    () => memEntries.filter(entry => entry.effective),
+    [memEntries],
+  )
+
+  const tabs: readonly { id: PrimaryTab; icon: IconName; label: string; count: number }[] = [
+    { id: 'board', icon: 'board', label: t('tabBoard'), count: allItems.length },
+    { id: 'project', icon: 'folder', label: t('tabProjectMemory'), count: projectCount },
+    { id: 'personal', icon: 'user', label: t('tabPersonalProfile'), count: personalCount },
+  ]
+
+  const onTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let next = index
+    if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length
+    else if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = tabs.length - 1
+    else return
+    event.preventDefault()
+    navigate({ page: tabs[next]!.id })
+    event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]').item(next)?.focus()
   }
 
   return <div className="dt-shell">
-    {!state ? (
+    <header className="dt-board-bar">
+      <nav className="dt-tabs" role="tablist" aria-label={t('tabNavAria')}>
+        {tabs.map((tab, index) => {
+          const selected = route.page === tab.id
+          return <button key={tab.id} type="button" role="tab" className="dt-tab"
+            aria-selected={selected} tabIndex={selected ? 0 : -1}
+            onClick={() => navigate({ page: tab.id })}
+            onKeyDown={event => onTabKeyDown(event, index)}>
+            <Icon name={tab.icon} size={14} />
+            <span>{tab.label}</span>
+            <span className="dt-tab-count">{tab.count}</span>
+          </button>
+        })}
+      </nav>
+
+      <div className="dt-bar-right">
+        {route.page === 'board' && <>
+          <div className="dt-filter-pills">
+            <button type="button" className="dt-fchip" aria-pressed={boardFilter === 'all'}
+              onClick={() => setBoardFilter('all')}>{t('boardFilterAll')} {allItems.length}</button>
+            <button type="button" className="dt-fchip" aria-pressed={boardFilter === 'working'}
+              onClick={() => setBoardFilter(cur => cur === 'working' ? 'all' : 'working')}>{t('boardFilterWorking')} {workingCount}</button>
+            <button type="button" className="dt-fchip" aria-pressed={boardFilter === 'blocked'}
+              onClick={() => setBoardFilter(cur => cur === 'blocked' ? 'all' : 'blocked')}>
+              {blockedCount > 0 && <span className="dt-fchip-dot" aria-hidden="true" />}
+              <span>{t('boardFilterBlocked')} {blockedCount}</span>
+            </button>
+          </div>
+          <input type="search" className="dt-board-search" value={boardSearch}
+            placeholder={t('boardSearchPlaceholder')} aria-label={t('boardSearchPlaceholder')}
+            onChange={event => setBoardSearch(event.target.value)} />
+        </>}
+        <button type="button" className="dt-icon-btn" aria-label={t('glossary')} title={t('glossary')}
+          aria-haspopup="dialog" onClick={() => setGlossary(true)}>
+          <Icon name="question" size={15} />
+        </button>
+      </div>
+    </header>
+
+    {route.page === 'project' || route.page === 'personal' ? (
+      <MemoryPanel scope={route.page} workspaceId={activeWorkspaceId} currentWorkspace={currentWorkspace}
+        workspaces={cleanWorkspaces} onSelectWorkspace={setChosenWorkspace}
+        onOpenProjectTab={() => navigate({ page: 'project' })}
+        entries={memEntries} projectPath={memProjectPath} loading={memLoading} loadError={memError}
+        onReload={reloadMemories} />
+    ) : !state ? (
       <div className="dt-board-state">
         {error ? <>
           <Icon name="alert" size={20} />
           <p className="dt-error" role="alert">{error.message}</p>
-          <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} onClick={() => { void reload() }}>{t('retryLoad')}</Button>
+          <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />}
+            onClick={() => { void reload(); void reloadTickets(); void reloadMemories() }}>{t('retryLoad')}</Button>
         </> : <p className="dt-hint">{t('loading')}</p>}
       </div>
     ) : <>
       {error && <div className="dt-error-strip" role="status"><Icon name="alert" size={14} /><span>{error.message}</span></div>}
-      <TaskWorkbench state={state} onOpenGlossary={() => setGlossary(true)} />
+      <TaskWorkbench state={state} items={allItems} loaded={ticketPage !== undefined} error={ticketsError}
+        reload={reloadTickets} filter={boardFilter} search={boardSearch}
+        onResetFilters={() => { setBoardFilter('all'); setBoardSearch('') }}
+        appliedMemories={appliedMemories} onOpenProjectMemory={() => navigate({ page: 'project' })} />
     </>}
     <Glossary open={glossary} onClose={() => setGlossary(false)} />
   </div>
 }
 
-/** Root read-only task panel component managing route history and shared panel state. */
+/** Root task and memory panel component managing single-layer Tab routing and shared panel state. */
 export function App({ t, openSession, currentWorkspace, workspaces }: AppProps) {
   const [location, setLocation] = useState(initialLocation)
   useEffect(() => { remember(location) }, [location])
@@ -103,6 +223,6 @@ export function App({ t, openSession, currentWorkspace, workspaces }: AppProps) 
     stack: current.stack.slice(0, -1),
   })), [])
   return <PanelProvider t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
-    <Pages key={currentWorkspace} route={location.route} currentWorkspace={currentWorkspace} workspaces={workspaces} />
+    <Pages route={location.route} currentWorkspace={currentWorkspace} workspaces={workspaces} />
   </PanelProvider>
 }

@@ -1,6 +1,7 @@
 /** Application composition root and lifecycle manager for dsh-superagent. */
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { isLoopbackHost } from '@deepseek-ai/dsh-host-webserver'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-session-persistence'
@@ -90,6 +91,7 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /** Non-zero while a Router tool or pre-step intake is executing an Engine command, suppressing duplicate self-triggered notices. */
   private quiet = 0
+  private readonly localMemoryOwner?: string
   readonly machine: Machine
   constructor(ctx: Context, machine: Machine, restart: () => void) {
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
@@ -99,6 +101,10 @@ export class Runtime extends Service implements SourceHost {
     try {
       super(ctx, 'orchestrator')
       this.machine = machine
+      const webHost = (ctx as { webServer?: { host?: string } }).webServer?.host
+      this.localMemoryOwner = machine.localMemoryOwner === 'off'
+        ? undefined
+        : (machine.localMemoryOwner ?? (webHost && isLoopbackHost(webHost) ? 'default' : undefined))
       const runtime = this
       this.releaseLock = async () => { release() }
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
@@ -120,7 +126,7 @@ export class Runtime extends Service implements SourceHost {
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), context: ctx, sourceLink: link,
         repliedTo: trigger => repliedTo(links, trigger) }
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, memory: new SessionMemory(ctx, store, machine.localMemoryOwner), health: board.claim('models'),
+      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, memory: new SessionMemory(ctx, store, this.localMemoryOwner), health: board.claim('models'),
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
@@ -263,7 +269,7 @@ export class Runtime extends Service implements SourceHost {
     const { ctx, store, sources, commands, executor, health, setup } = this
     return {
       ctx, store, sources, commands, executor, health,
-      memoryPanel: new MemoryPanelStore(store, ctx, this.machine.localMemoryOwner),
+      memoryPanel: new MemoryPanelStore(store, ctx, this.localMemoryOwner),
       get ready() { return runtime.ready },
       get setupProblem() { return setup.problem },
       configured: () => setup.configured(),

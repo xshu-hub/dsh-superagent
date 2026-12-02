@@ -46,6 +46,8 @@ const ICON_PATHS = {
   branch: 'M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 9a9 9 0 0 1-9 9',
   file: 'M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6',
   cpu: 'M9 9h6v6H9zM4 9h2M4 15h2M18 9h2M18 15h2M9 4v2M15 4v2M9 18v2M15 18v2M6 6h12v12H6z',
+  user: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z',
+  plus: 'M12 5v14M5 12h14',
 } as const satisfies Record<string, string>
 export type IconName = keyof typeof ICON_PATHS
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
@@ -234,18 +236,6 @@ export function AgentAvatar({ seed, size = 18 }: { seed: string; size?: number }
   const glyph = seed.trim().replace(/^[^a-zA-Z0-9\u4e00-\u9fa5]+/, '').slice(0, 1).toUpperCase()
   return <span className="dt-agent-avatar" data-tone={tone} style={{ width: size, height: size }} aria-hidden="true">
     {glyph && tone === 'indigo' ? <span>{glyph}</span> : <Icon name={tone === 'amber' ? 'spark' : 'bot'} size={Math.max(10, size - 6)} />}
-  </span>
-}
-
-/** Overlapping circular avatar stack (`-space-x-1.5`) with `+N` overflow badge for active agents. */
-export function AgentAvatarStack({ seeds, size = 18, max = 3 }: { seeds: readonly string[]; size?: number; max?: number }) {
-  const visible = seeds.slice(0, max)
-  const extra = seeds.length - visible.length
-  return <span className="dt-avatar-stack" aria-hidden="true">
-    {visible.map((seed, index) => <span key={`${seed}-${index}`} className="dt-avatar-ring">
-      <AgentAvatar seed={seed} size={size} />
-    </span>)}
-    {extra > 0 && <span className="dt-avatar-more">+{extra}</span>}
   </span>
 }
 

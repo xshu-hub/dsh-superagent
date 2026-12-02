@@ -4,18 +4,21 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
 import { apply } from '../src/client/index.tsx'
-import { zh } from '../src/client/locales.ts'
+import { en, zh } from '../src/client/locales.ts'
 import { MemoryPanel } from '../src/client/memory-panel.tsx'
+import { PanelProvider } from '../src/client/provider.tsx'
 import { ticketDetail, ticketSummary } from './fixtures/panel-server.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: () => string }; component: ComponentType<Record<string, unknown>> }
-const t = ((key: keyof typeof zh, params?: Record<string, unknown>) => {
-  const template = zh[key] ?? key
+const makeT = (dict: Record<string, string>) => ((key: keyof typeof zh, params?: Record<string, unknown>) => {
+  const template = dict[key] ?? key
   return params ? template.replace(/\{(\w+)\}/g, (match, name: string) => name in params ? String(params[name]) : match) : template
 }) as never
+const t = makeT(zh)
+const tEn = makeT(en)
 
 function fixture(listed: string[]) {
   const entries: Entry[] = []
@@ -68,6 +71,7 @@ const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     return Response.json({ items, total: items.length, next_offset: null })
   }
   if (path.startsWith('tickets/')) return Response.json(ticketDetail())
+  if (path === 'memory') return Response.json({ project: null, workspaces: [], entries: [] })
   return Response.json({ error: 'unavailable' }, { status: 503 })
 }))
 
@@ -77,56 +81,72 @@ afterEach(() => { vi.unstubAllGlobals() })
 it('keeps the two memory scopes separate and sends only a confirmed, versioned forget', async () => {
   let removed = false
   const submitted: unknown[] = []
-  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (new URL(url, 'http://127.0.0.1').pathname.endsWith('/state')) {
+      return Response.json({ setup: { problem: null }, counts: { todo: 0, inProgress: 0, inReview: 0, blocked: 0, done: 0, activeAgents: 0, backgroundTasks: 0 }, health: {} })
+    }
     if (init.method === 'POST') {
       submitted.push(JSON.parse(String(init.body))); removed = true
       return Response.json({ updated: true })
     }
     const rule = { dimension: 'report_style', condition: 'review', version: 4, basis: 'explicit', effective: true, sources: [] }
-    return Response.json({ project: '/projects/pay', entries: [{ ...rule, scope: 'personal', value: 'Personal rule' },
-      ...removed ? [] : [{ ...rule, scope: 'project', value: 'Project rule' }]] })
+    return Response.json({ project: '/projects/pay', workspaces: [{ workspaceId: 'pay', path: '/projects/pay' }],
+      entries: [{ ...rule, scope: 'personal', value: 'Personal rule' },
+        ...removed ? [] : [{ ...rule, scope: 'project', value: 'Project rule' }]] })
   })
   const container = document.createElement('div')
   document.body.append(container)
   const root = createRoot(container)
   const click = async (label: string) => {
-    const button = [...container.querySelectorAll('button')].find(b => b.textContent?.startsWith(label))
-    expect(button).toBeTruthy()
+    const button = [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === label)
+    expect(button, `button ${label}`).toBeTruthy()
     await act(async () => button!.click())
   }
+  const renderScope = async (scope: 'personal' | 'project') => {
+    await act(async () => root.render(<PanelProvider t={tEn} interval={60_000}>
+      <MemoryPanel scope={scope} workspaceId="pay" />
+    </PanelProvider>))
+  }
   try {
-    await act(async () => root.render(<MemoryPanel workspaceId="pay" language="en" onBack={() => {}} openSession={async () => {}} />))
+    await renderScope('personal')
     expect(container.querySelector('article')?.textContent).toContain('Personal rule')
-    await click('Current Project')
+    expect(container.querySelector('.dt-repo-select')).toBeNull()
+    await renderScope('project')
     expect(container.querySelector('article')?.textContent).toContain('Project rule')
-    await click('Forget'); await click('Keep')
+    await click('Delete'); await click('Keep')
     expect(submitted).toEqual([])
-    await click('Forget'); await click('Forget memory')
+    await click('Delete'); await click('Confirm delete')
     expect(submitted).toEqual([{ workspaceId: 'pay', scope: 'project', dimension: 'report_style', condition: 'review', version: 4, operation: 'forget' }])
     expect(container.querySelector('article')).toBeNull()
-    await click('Personal Profile')
+    await renderScope('personal')
     expect(container.querySelector('article')?.textContent).toContain('Personal rule')
   } finally { act(() => root.unmount()); container.remove() }
 })
 
 it('shows the selected memory and its original evidence together and searches only the active scope', async () => {
   const entries = ['First', 'Second'].map((value, index) => ({
-    scope: 'project', value, dimension: 'report_style', condition: 'condition-' + index, basis: 'explicit', version: 1,
-    sources: [{ session: 'router-a', message: value, day: '2026-12-01' }],
+    scope: 'project', value, dimension: 'report_style', condition: 'condition-' + index, basis: 'explicit', version: 1, effective: true,
+    sources: [{ session: 'router-a', message: value, day: '2026-12-01', optionRef: '' }],
   }))
   vi.stubGlobal('fetch', async (url: string) => {
-    const message = new URL(url, 'http://localhost').searchParams.get('message')
-    return Response.json(message ? { excerpt: message + ' original', options: '' } : { project: '/pay', entries })
+    const parsed = new URL(url, 'http://localhost')
+    if (parsed.pathname.endsWith('/state')) {
+      return Response.json({ setup: { problem: null }, counts: { todo: 0, inProgress: 0, inReview: 0, blocked: 0, done: 0, activeAgents: 0, backgroundTasks: 0 }, health: {} })
+    }
+    const message = parsed.searchParams.get('message')
+    return Response.json(message ? { excerpt: message + ' original', options: '' } : { project: '/pay', workspaces: [], entries })
   })
   const container = document.createElement('div')
   document.body.append(container)
   const root = createRoot(container)
   try {
-    await act(async () => root.render(<MemoryPanel workspaceId="pay" initialScope="project" language="en" onBack={() => {}} openSession={async () => {}} />))
+    await act(async () => root.render(<PanelProvider t={tEn} interval={60_000}>
+      <MemoryPanel scope="project" workspaceId="pay" />
+    </PanelProvider>))
     const records = () => [...container.querySelectorAll('article')]
-    expect(records().map(card => card.querySelector('.mp-value')?.textContent).sort()).toEqual(['First', 'Second'])
+    expect(records().map(card => card.querySelector('.dt-mem-value')?.textContent).sort()).toEqual(['First', 'Second'])
     const toggle = async (value: string) => act(async () => {
-      const record = records().find(card => card.querySelector('.mp-value')?.textContent === value)!
+      const record = records().find(card => card.querySelector('.dt-mem-value')?.textContent === value)!
       record.querySelector<HTMLButtonElement>('button[aria-controls]')!.click()
     })
     await toggle('First')
@@ -145,7 +165,7 @@ it('shows the selected memory and its original evidence together and searches on
     expect(records()[0]?.textContent).toContain('First')
     await search('missing')
     expect(container.querySelector('article')).toBeNull()
-    expect(container.textContent).toContain('No memories match your current filters')
+    expect(container.textContent).toContain(en.memoryEmptyFiltered)
     await search('')
     expect(records()).toHaveLength(2)
   } finally { act(() => root.unmount()); container.remove() }
@@ -154,21 +174,26 @@ it('shows the selected memory and its original evidence together and searches on
 it.each(['correct', 'forget'] as const)('keeps the reviewed version for a pending %s through refresh', async operation => {
   let version = 4
   const sent: number[] = []
-  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (new URL(url, 'http://localhost').pathname.endsWith('/state')) {
+      return Response.json({ setup: { problem: null }, counts: { todo: 0, inProgress: 0, inReview: 0, blocked: 0, done: 0, activeAgents: 0, backgroundTasks: 0 }, health: {} })
+    }
     if (init.method === 'POST') {
       sent.push(JSON.parse(String(init.body)).version)
       return Response.json({ error: 'Memory changed' }, { status: 409 })
     }
-    return Response.json({ project: '/pay', entries: [{ scope: 'personal', dimension: 'report_style',
+    return Response.json({ project: '/pay', workspaces: [], entries: [{ scope: 'personal', dimension: 'report_style',
       condition: 'default', value: version === 4 ? 'Reviewed' : 'Newer', version, effective: true, basis: 'explicit', sources: [] }] })
   })
   const container = document.createElement('div')
   document.body.append(container)
   const root = createRoot(container)
-  const button = (text: string) => [...container.querySelectorAll('button')].find(b => b.textContent === text)
+  const button = (text: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === text)
   try {
-    await act(async () => root.render(<MemoryPanel workspaceId="pay" language="en" onBack={() => {}} openSession={async () => {}} />))
-    await act(async () => button(operation === 'correct' ? 'Correct' : 'Forget')!.click())
+    await act(async () => root.render(<PanelProvider t={tEn} interval={60_000}>
+      <MemoryPanel scope="personal" workspaceId="pay" />
+    </PanelProvider>))
+    await act(async () => button(operation === 'correct' ? 'Edit' : 'Delete')!.click())
     if (operation === 'correct') {
       const input = container.querySelector('textarea')!
       await act(async () => {
@@ -178,9 +203,53 @@ it.each(['correct', 'forget'] as const)('keeps the reviewed version for a pendin
     }
     version = 5
     await act(async () => button('Refresh')!.click())
-    const confirm = button(operation === 'correct' ? 'Save rule' : 'Forget memory')
+    const confirm = button(operation === 'correct' ? 'Save' : 'Confirm delete')
     if (confirm && !confirm.disabled) await act(async () => confirm.click())
     expect(sent).not.toContain(5)
+  } finally { act(() => root.unmount()); container.remove() }
+})
+
+it('supports quick-adding a memory rule and toggling auto-learning from the memory tab', async () => {
+  const posts: Record<string, unknown>[] = []
+  let paused = false
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (new URL(url, 'http://localhost').pathname.endsWith('/state')) {
+      return Response.json({ setup: { problem: null }, counts: { todo: 0, inProgress: 0, inReview: 0, blocked: 0, done: 0, activeAgents: 0, backgroundTasks: 0 }, health: {} })
+    }
+    if (init.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      posts.push(body)
+      if (body.operation === 'pause') paused = true
+      if (body.operation === 'resume') paused = false
+      return Response.json({ updated: true })
+    }
+    return Response.json({
+      project: '/pay', workspaces: [{ workspaceId: 'pay', path: '/pay' }],
+      entries: paused ? [{ scope: 'project', dimension: 'report_style', condition: '*', value: '', basis: 'paused', version: 2, effective: false, sources: [] }] : [],
+    })
+  })
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  const button = (text: string) => [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === text)
+  try {
+    await act(async () => root.render(<PanelProvider t={tEn} interval={60_000}>
+      <MemoryPanel scope="project" workspaceId="pay" />
+    </PanelProvider>))
+    const input = container.querySelector<HTMLInputElement>('.dt-mem-value-input')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'Run npm run check before shipping')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => { container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+    expect(posts[0]).toMatchObject({ workspaceId: 'pay', scope: 'project', operation: 'create', value: 'Run npm run check before shipping' })
+
+    await act(async () => { container.querySelector<HTMLButtonElement>('.dt-learn-pill')!.click() })
+    await act(async () => { button('Pause learning')!.click() })
+    expect(posts[1]).toEqual({ workspaceId: 'pay', scope: 'project', operation: 'pause' })
+
+    await act(async () => { button('Resume auto-learn')!.click() })
+    expect(posts[2]).toEqual({ workspaceId: 'pay', scope: 'project', operation: 'resume' })
   } finally { act(() => root.unmount()); container.remove() }
 })
 
@@ -228,7 +297,6 @@ it('polls one request at a time, keeps the data while new dependencies load, and
   const root = createRoot(container)
   await act(async () => { root.render(<Harness />) })
   expect(calls).toHaveLength(1)
-  // A slow response holds the next poll back instead of overlapping.
   await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
   expect(calls).toHaveLength(1)
   await act(async () => { calls[0]!.done(['a']) })
@@ -239,7 +307,6 @@ it('polls one request at a time, keeps the data while new dependencies load, and
   expect(shown).toEqual({ data: ['a'], limit: 2 })
   await act(async () => { calls[2]!.done(['a', 'b']) })
   expect(shown.data).toEqual(['a', 'b'])
-  // A late response to the superseded request must not replace the newer result.
   await act(async () => { calls[1]!.done(['stale']) })
   expect(shown.data).toEqual(['a', 'b'])
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
@@ -267,7 +334,6 @@ it('tells a dsh-superagent that does not answer from a record it does not have, 
   }
   expect(await failure(async () => { throw new TypeError('Failed to fetch') })).toEqual({ message: 'offline', status: 0, missing: false,
     unreachable: true })
-  // DSH's web server answers an empty 404 while dsh-superagent's routes are unregistered.
   expect(await failure(async () => new Response(null, { status: 404 }))).toEqual({ message: 'not running', status: 404, missing: false,
     unreachable: true })
   expect(await failure(async () => new Response(null, { status: 502 }))).toEqual({ message: 'server 502', status: 502, missing: false,

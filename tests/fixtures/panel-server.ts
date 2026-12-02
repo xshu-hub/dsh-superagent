@@ -149,6 +149,20 @@ export const problemOf = (code: SetupCode, values: Record<string, string> = {}) 
 export interface PanelServer {
   tickets: { open: TicketRow[]; ended: TicketRow[] }
   ticketDetails: Record<string, TicketPageView>
+  memories: {
+    project: string | null
+    workspaces: { workspaceId: string; path: string }[]
+    entries: {
+      scope: 'personal' | 'project'
+      dimension: string
+      condition: string
+      value: string
+      basis: string
+      version: number
+      effective: boolean
+      sources: { session: string; message: string; day: string; optionRef: string }[]
+    }[]
+  }
   searchTickets?: TicketRow[]
   requests: { path: string; method: string; body?: unknown }[]
   /** Requests with undeclared query params or invalid body presence; asserted empty after each test. */
@@ -197,6 +211,7 @@ function initial(): PanelServer {
     setup: { problem: null },
     tickets: { open: [ticketSummary()], ended: [ended] },
     ticketDetails: { t1: ticketDetail() },
+    memories: { project: '/projects/demo', workspaces: [{ workspaceId: 'ws-1', path: '/projects/demo' }], entries: [] },
   }
 }
 
@@ -276,6 +291,7 @@ class Reply extends Response {
     server.pending++
   }
   override async text() { server.pending--; return super.text() }
+  override async json() { server.pending--; return super.json() }
 }
 
 export function usePanelServer(cleanup: () => void) {
@@ -290,6 +306,13 @@ export function usePanelServer(cleanup: () => void) {
       const method = init?.method ?? 'GET'
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
+      if (path === 'memory') {
+        if (method === 'GET') {
+          const session = address.searchParams.get('session')
+          return new Reply(session ? { excerpt: '', options: '' } : server.memories, 200)
+        }
+        if (method === 'POST') return new Reply({ updated: true }, 200)
+      }
       const route = match(method, path.split('/'))
       if (!route) return new Reply({ error: 'Unknown operation' }, 404)
       const answer = await run(route.key, route.params, address.searchParams, body)

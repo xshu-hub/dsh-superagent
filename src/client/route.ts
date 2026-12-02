@@ -1,23 +1,19 @@
-/** Typed Kanban board routes (`board` and read-only `ticket` detail) with sessionStorage location history. */
+/** Typed single-layer primary Tab routes (`board`, `project`, `personal`) with sessionStorage persistence. */
 import type { T } from './text.ts'
 
-export type Route =
-  | { page: 'board'; id?: undefined }
-  | { page: 'memory'; id?: undefined }
-  | { page: 'ticket'; id: string }
+export type PrimaryTab = 'board' | 'project' | 'personal'
+export type Route = { page: PrimaryTab }
 
 export const HOME: Route = { page: 'board' }
 
 export const routeLabel = (t: T, route: Route): string =>
-  route.page === 'ticket' ? t('term.ticket') : route.page === 'memory' ? t('memoryPanel') : t('boardTitle')
+  route.page === 'project' ? t('tabProjectMemory') : route.page === 'personal' ? t('tabPersonalProfile') : t('tabBoard')
 
-/** Validate and normalize a stored route, falling back to `undefined` for legacy or removed pages. */
+/** Validate and normalize a stored route, mapping legacy memory routes and ignoring removed sub-pages. */
 export function parseRoute(value: unknown): Route | undefined {
-  const { page, id } = (value ?? {}) as { page?: unknown; id?: unknown }
-  const record = typeof id === 'string' && id ? id : undefined
-  if (page === 'board') return { page: 'board' }
-  if (page === 'memory') return { page: 'memory' }
-  if ((page === 'ticket' || page === 'execution') && record) return { page: 'ticket', id: record }
+  const { page } = (value ?? {}) as { page?: unknown }
+  if (page === 'board' || page === 'project' || page === 'personal') return { page }
+  if (page === 'memory') return { page: 'project' }
   return undefined
 }
 

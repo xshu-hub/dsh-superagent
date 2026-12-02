@@ -51,11 +51,11 @@ Users initiate tasks by selecting `Superagent Router` (`dsh-superagent-router`) 
 3. The Router LLM calls `orchestrator_route` in that same turn to accept, attach, stop or ignore, and replies directly in chat.
 4. `routerSessionOfTicket`, `routerSessionOfTrigger` and `routerSessionOfThread` resolve which Router conversation owns each Ticket or Thread so worker questions (`worker_attention`), completion reports (`worker_report`) and notices are delivered back to the exact Router Session that started the Ticket.
 
-### Read-Only HTTP API & Kanban Client
+### HTTP API & Single-Layer 3-Tab Client
 
-`registerRoutes` (`src/app/http.ts`) exposes only four read-only `GET` routes defined in `src/app/api.ts`: `GET state`, `GET search`, `GET tickets`, and `GET tickets/:id`. All non-`GET` methods return `404`.
+`registerRoutes` (`src/app/http.ts`) exposes four read-only Kanban `GET` routes defined in `src/app/api.ts` (`GET state`, `GET search`, `GET tickets`, `GET tickets/:id`) plus authenticated local-browser memory management under `/orchestrator/api/memory` (`GET` list/evidence and `POST` create/correct/forget/pause/resume).
 
-The client bundle (`src/client/index.tsx`) registers only the **Superagent** sidebar panel (no Plugin Manager settings component) and renders the pure read-only 4-column stage Kanban board (`src/client/board.tsx`), split-pane Ticket peek inspector and full read-only Ticket detail view (`src/client/ticket.tsx`), search bar and bilingual glossary (`src/client/app.tsx`), and one-click navigation (`src/navigation.ts`) to Router and Executor Sessions.
+The client bundle (`src/client/index.tsx`) registers only the **Superagent** sidebar panel (no Plugin Manager settings component) and renders a slim `48px` single-layer 3-Tab shell (`src/client/app.tsx`: `Task Board`, `Project Memory`, `Personal Profile`) with a 5-column Kanban board and collapsible `IssuePeek` drawer (`src/client/board.tsx`), single-scope memory management (`src/client/memory-panel.tsx`), bilingual glossary, and one-click navigation (`src/navigation.ts`) to Router and Executor Sessions.
 
 ## Dependency rules
 
@@ -96,7 +96,7 @@ The client bundle (`src/client/index.tsx`) registers only the **Superagent** sid
 | `src/app/outbox.ts` | `Outbox` durable receipt writer and `reply` effect handler |
 | `src/app/notices.ts` | Router Session notices and worker report/follow-up relays |
 | `src/app/profile-memory.ts` | Scoped preferences, evidence, suppression and ordering in SQLite |
-| `src/app/memory-panel.ts` | Browser owner, workspace scope and version-checked memory edits |
+| `src/app/memory-panel.ts` | Browser owner, worker-filtered workspace scope and version-checked memory create/edit/forget/toggle operations |
 | `src/app/session-memory.ts` | Human identity and workspace resolution, session context and shared memory tool |
 | `src/app/store.ts` | SQLite `Store` implementation and schema management |
 | `src/app/store-read.ts` | Read-only SQLite queries for Ticket views, timelines and search |
@@ -139,23 +139,21 @@ The client bundle (`src/client/index.tsx`) registers only the **Superagent** sid
 | `src/sources/dsh.ts` | Built-in `dsh` Router conversation SourceKind, inline pre-step intake and multi-session Router lookup |
 | `src/sources/admission-context.ts` | Bounded Thread message window builder for proactive assessments |
 | `src/client/index.tsx` | Client plugin entry registering the **Superagent** Kanban sidebar view |
-| `src/client/app.tsx` | Top-level read-only Kanban shell: header, capacity pill, search, glossary and board/ticket view switch |
-| `src/client/memory-panel.tsx` | Personal and project memory lists, evidence and editing actions |
-| `src/client/memory-panel.css` | Responsive styles for the memory panel |
-| `src/client/memory-api.ts` | Authenticated memory listing and editing requests |
-| `src/client/provider.tsx` | React context providing localized copy, API polling, search and Session navigation |
-| `src/client/api.ts` | Typed client fetchers and polling hooks for the read-only Kanban API |
-| `src/client/route.ts` | Kanban route state (`board` with optional peek drawer or `ticket` detail view) |
-| `src/client/board.tsx` | 4-column stage Kanban board (`Pending`, `Working`, `Waiting for a Trigger`, `Ended`) and split-pane `TicketPeek` |
-| `src/client/ticket.tsx` | Read-only `TicketPage` detail view with Router and Executor Session jump buttons |
-| `src/client/controls.tsx` | Local UI primitives (`Button`, `Badge`, `Dialog`, `SearchInput`, `EmptyState`) matching DSH design tokens |
-| `src/client/widgets.tsx` | Shared read-only UI building blocks (`Section`, `PageHead`, `Time`, `SessionJump`, `SetupBanner`, `Markdown`) |
-| `src/client/rows.tsx` | Ticket and Thread summary rows and chips |
+| `src/client/app.tsx` | Top-level single-layer 3-Tab shell (`Task Board`, `Project Memory`, `Personal Profile`), inline board filters/search, and bilingual glossary |
+| `src/client/memory-panel.tsx` | Single-scope Project Memory and Personal Profile views with quick-add, inline editing, evidence quotes, and learning toggle |
+| `src/client/memory-api.ts` | Authenticated memory listing, evidence, creation, editing, and learning-toggle requests |
+| `src/client/provider.tsx` | React context providing localized copy, API polling, and Session navigation |
+| `src/client/api.ts` | Typed client fetchers and polling hooks for the Kanban API |
+| `src/client/route.ts` | Single-layer primary Tab route state (`board`, `project`, `personal`) persisted in sessionStorage |
+| `src/client/board.tsx` | 5-column Kanban board and collapsible single-pane `IssuePeek` drawer |
+| `src/client/controls.tsx` | Local UI primitives (`Button`, `Tag`, `Modal`, `DisclosureRow`, `StatusIcon`) matching DSH design tokens |
+| `src/client/widgets.tsx` | Shared UI building blocks (`When`, `SetupMessage`, `KeyValues`, `SessionButton`, `StageMark`, `MarkdownLite`) |
+| `src/client/rows.tsx` | Ticket and Thread summary chips |
 | `src/client/markdown.ts` | Lightweight Markdown block and inline parser for reports and questions |
 | `src/client/text.ts` | Localization helpers for stages, outcomes, reasons and relative timestamps |
-| `src/client/marks.ts` | Visual stage and outcome indicators (`ticketMark`, `decisionMark`) |
+| `src/client/marks.ts` | Visual stage and outcome indicators (`ticketMark`, `displayStatusMark`, `decisionMark`) |
 | `src/client/locales.ts` | Bilingual (`zh` / `en`) copy and domain glossary |
-| `src/client/client.css`, `css.d.ts` | Kanban board and detail stylesheet and TypeScript CSS module declaration |
+| `src/client/client.css`, `css.d.ts` | Unified single-line stylesheet for the 3-Tab shell, Kanban board, `IssuePeek`, and memory tabs |
 
 ## Tests
 

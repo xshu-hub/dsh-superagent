@@ -1,24 +1,24 @@
 // @vitest-environment jsdom
-// Multica-aligned 5-lane Kanban board: empty state, normal multi-lane data, filters, ultra-long boundary data, and IssuePeek.
+// 5-lane Kanban board: empty 5-lane rendering, inline topbar filters & search, ultra-long boundaries, and collapsible IssuePeek.
 import { act } from 'react'
 import { expect, it } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { usePanel, mount, settle, all, click, find, text } from './fixtures/panel.tsx'
+import { usePanel, mount, settle, all, click, find, text, type } from './fixtures/panel.tsx'
 import { problemOf, server, ticketDetail, ticketSummary } from './fixtures/panel-server.ts'
 
 usePanel()
 
-it('renders clean empty 5-column Kanban tracks with zero counts and no WorkingChip when there are 0 tickets', async () => {
+it('renders all 5 Kanban lanes with zero counts when there are no tickets', async () => {
   server.tickets = { open: [], ended: [] }
   await mount()
-  const cols = all('.dt-col')
-  expect(cols).toHaveLength(5)
-  expect(cols.map(col => col.querySelector('.dt-col-count')?.textContent)).toEqual(['0', '0', '0', '0', '0'])
+  expect(document.querySelector('.dt-empty-card')).toBeNull()
+  expect(all('.dt-col')).toHaveLength(5)
+  expect(all('.dt-col .dt-col-count').map(el => el.textContent)).toEqual(['0', '0', '0', '0', '0'])
   expect(all('.dt-card')).toHaveLength(0)
-  expect(document.querySelector('.dt-working-chip')).toBeNull()
+  expect(all('.dt-fchip')).toHaveLength(3)
 })
 
-it('renders Multica 5-lane cards, WorkingChip avatar stack (+N overflow), and Multica status/agent filters', async () => {
+it('renders 5-lane cards with inline topbar filter pills and instant search', async () => {
   server.tickets = {
     open: [
       ticketSummary({
@@ -47,39 +47,30 @@ it('renders Multica 5-lane cards, WorkingChip avatar stack (+N overflow), and Mu
   }
   await mount()
 
-  // All 5 columns populated with accurate counts: 1, 4, 1, 1, 1.
   expect(all('.dt-col .dt-col-count').map(el => el.textContent)).toEqual(['1', '4', '1', '1', '1'])
 
-  // Top-right WorkingChip shows 3 avatars + "+1" overflow badge and total "4".
-  const workingChip = document.querySelector<HTMLButtonElement>('.dt-working-chip')!
-  expect(workingChip).not.toBeNull()
-  expect(workingChip.querySelector('.dt-avatar-more')?.textContent).toBe('+1')
-  expect(workingChip.querySelector('.dt-working-chip-count')?.textContent).toBe('4')
-
-  // Clicking WorkingChip toggles "Agents working" scope (4 cards visible).
-  await click(workingChip)
+  // Filter by "进行中" inline chip -> 4 running cards visible.
+  const workingBtn = all('.dt-fchip')[1]!
+  await click(workingBtn)
   expect(all('.dt-card')).toHaveLength(4)
-  await click(workingChip)
-  expect(all('.dt-card')).toHaveLength(8)
 
-  // Multica Filter Popover: filter by status "已阻塞", verify active chip, then reset.
-  await click(find(zh.filterTooltip))
-  const blockedCheck = [...document.querySelectorAll<HTMLButtonElement>('.dt-filter-pop [role="checkbox"]')]
-    .find(btn => btn.textContent?.includes(zh['lane.blocked']))!
-  await click(blockedCheck)
-  expect(all('.dt-col')).toHaveLength(1)
+  // Filter by "待你处理" inline chip -> 1 blocked card visible.
+  const blockedBtn = all('.dt-fchip')[2]!
+  await click(blockedBtn)
   expect(all('.dt-card')).toHaveLength(1)
-  expect(document.querySelector('.dt-filter-chip')?.textContent).toContain(zh['lane.blocked'])
 
-  // Combine with impossible agent state ("运行中" + "已阻塞") -> shows empty-filter bar with one-click reset.
-  const runningCheck = [...document.querySelectorAll<HTMLButtonElement>('.dt-filter-pop [role="checkbox"]')]
-    .find(btn => btn.textContent?.includes(zh.filterAgentRunning))!
-  await click(runningCheck)
+  // Search non-matching text -> empty-filter bar with reset button restores all 8 cards.
+  const searchInput = document.querySelector<HTMLInputElement>('.dt-board-search')!
+  await type(searchInput, 'no-such-ticket')
   expect(all('.dt-card')).toHaveLength(0)
   expect(text()).toContain(zh.filterEmpty)
-  await click(find(zh.filterClear))
-  expect(all('.dt-col')).toHaveLength(5)
+  await click(find(zh.filterReset))
   expect(all('.dt-card')).toHaveLength(8)
+
+  // Search by SA-# number.
+  await type(searchInput, 'SA-7')
+  expect(all('.dt-card')).toHaveLength(1)
+  expect(all('.dt-card')[0]?.textContent).toContain('确认数据库迁移窗口')
 })
 
 it('handles ultra-long unbroken strings, empty titles, huge token numbers, and 55-card dense columns cleanly', async () => {
@@ -131,24 +122,24 @@ it('handles ultra-long unbroken strings, empty titles, huge token numbers, and 5
 
   await mount()
   expect(all('.dt-card')).toHaveLength(55)
-  // Empty whitespace title falls back cleanly to SA-# identifier.
   expect(all('.dt-card-title')[1]?.textContent).toBe('SA-11')
 
-  // Open floating IssuePeek on the ultra-long card and verify formatted huge telemetry & 40 changed files.
   await click(all('.dt-card')[0]!)
   await settle()
   const peek = document.querySelector('aside.dt-peek')!
   expect(peek.textContent).toContain('48.92M')
   expect(peek.textContent).toContain('5h 31m')
   expect(peek.textContent).toContain(zh.peekNoSummary)
-
-  await click(find(zh['inspectorTab.changes'], '[role="tab"]'))
   expect(peek.querySelectorAll('.dt-file-row')).toHaveLength(40)
   expect(peek.textContent).toContain('+12480')
 })
 
-it('supports 4-tab inspection, J/K card stepping, Escape focus restoration, and setup problem banners', async () => {
+it('supports collapsible IssuePeek sections without secondary tabs, applied-memory jump, J/K stepping, Escape focus restoration, and setup banners', async () => {
   server.setup.problem = problemOf('gitTooOld')
+  server.memories.entries = [{
+    scope: 'project', dimension: 'report_style', condition: 'default', value: '精简回执',
+    basis: 'explicit', version: 2, effective: true, sources: [],
+  }]
   server.tickets.open = [
     ticketSummary({ id: 't1', number: 1, title: '修复回归', summary: '已完成根因定位与单元测试' }, { stage: 'working' }),
     ticketSummary({
@@ -164,20 +155,21 @@ it('supports 4-tab inspection, J/K card stepping, Escape focus restoration, and 
   await click(card1)
   await settle()
   const peek = () => document.querySelector('aside.dt-peek')!
+  expect(all('[role="tab"]')).toHaveLength(3)
   expect(peek().textContent).toContain('已完成根因定位与单元测试')
   expect(peek().textContent).toContain('2.3k')
-
-  await click(find(zh['inspectorTab.changes'], '[role="tab"]'))
   expect(peek().textContent).toContain('src/login.tsx')
+  expect(peek().textContent).toContain('精简回执')
 
-  await click(find(zh['inspectorTab.tasks'], '[role="tab"]'))
+  // Expand Background & Timeline disclosure sections in-place.
+  const rows = [...peek().querySelectorAll<HTMLElement>('[data-disclosure-row]')]
+  await click(rows[2]!)
   expect(peek().textContent).toContain('sub-1')
   expect(peek().textContent).toContain('npm test')
-
-  await click(find(zh['inspectorTab.timeline'], '[role="tab"]'))
+  await click(rows[3]!)
   expect(peek().textContent).toContain('修一下登录页回归')
 
-  // J steps to the next visible card (t2) in-place; K steps back to t1.
+  // J steps to t2; K steps back to t1.
   await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', cancelable: true })) })
   await settle()
   expect(peek().querySelector('.dt-peek-id')?.textContent).toBe('SA-2')

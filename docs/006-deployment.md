@@ -17,20 +17,15 @@ Router conversations use the permissions selected in DSH. Workers run with `dang
 
 ### User profile and project memory
 
-For a private, single-user web profile, set the plugin's `localMemoryOwner` to a stable, non-secret name to share collaboration preferences across its local web RPC chats.
-Leave it unset on shared profiles. Messages with a trusted principal use that identity. Other unidentified messages use only their own session.
-
-For example, add the following override to the single-user profile's `cordis.patch.yml` and restart the profile.
+On a loopback single-user web profile (`127.0.0.1` / `localhost` / `::1`), local browser memory sharing is enabled by default so the **Project Memory** (`项目记忆`) and **Personal Profile** (`个人画像`) tabs work out of the box alongside local web RPC chats. To assign an explicit owner name or disable local-web sharing on a shared profile, set `localMemoryOwner` (or `localMemoryOwner: off`) in the profile's `cordis.patch.yml` and restart the profile.
 
 ```yaml
 - id: dsh-superagent
   config:
-    localMemoryOwner: my-private-profile
+    localMemoryOwner: my-private-profile # or 'off' on shared profiles
 ```
 
-In a Router chat or the Worker of an open ticket you can ask “记住我在架构讨论时优先用 agy”, “查看这个项目的回执约定和依据”, “更正这个项目的回执约定”, or “暂停学习这个项目的回执风格”. Name the project directory when managing a different workspace from a Router chat. Project defaults follow the same Git repository across its worktrees. A model request includes at most 12 effective preferences, prioritizing conditions that match the current task. Asking to list them also shows candidates and source references.
-
-From the Superagent board, open **Profile & memory** (画像与记忆) to inspect personal and project entries. The workspace picker follows the current chat and also lets you inspect another registered project. Expand an entry's evidence to see its source, correct its value or confirm forgetting it. Changes go directly to the same memory store used by Router and Worker.
+In a Router chat, an open Worker, or directly from the **Project Memory** and **Personal Profile** tabs in the Superagent header, you can add, edit, delete, adopt observed defaults, inspect source message quotes, or pause/resume auto-learning. Project defaults follow the same Git repository across its worktrees (temporary worker directories are filtered out). A model request includes at most 12 effective preferences, prioritizing conditions that match the current task.
 
 ## Prerequisites
 
@@ -73,21 +68,21 @@ dsh superagent --no-open
 Open the URL printed in the terminal:
 
 1. In Chat, choose **Superagent Router** from the preset dropdown and send a task request.
-2. In the left sidebar, click **Superagent** to view the read-only 4-column Ticket Kanban board and jump into Router or Executor Sessions.
+2. In the left sidebar, click **Superagent** to open the single-layer 3-Tab panel (5-column Task Board, Project Memory, Personal Profile) and jump into Router or Executor Sessions.
 
 Stop the process cleanly (`Ctrl+C` or `SIGTERM`) so running Executors cancel gracefully and release the state directory lock.
 
 ## Read-only HTTP API
 
-Memory management uses a separate `/orchestrator/api/memory` route within the same prefix. It requires an authenticated local browser and a configured single-user profile. A same-origin JSON POST edits or forgets one existing entry at its displayed version. A concurrent change returns HTTP 409.
+Memory management uses a separate `/orchestrator/api/memory` route within the same prefix. It requires an authenticated local browser and a loopback single-user profile (or explicit `localMemoryOwner`). A same-origin JSON POST creates, edits, forgets, or pauses/resumes auto-learning for scoped entries (versioned edits/forgets return HTTP 409 on concurrent changes).
 
 The Kanban board polls four local read-only endpoints under `http://127.0.0.1:<port>/orchestrator/api/` with header `x-orchestrator-request: 1` (requests without that header or from a non-loopback `Origin` receive `403`, and non-`GET` methods receive `404`):
 
 | Endpoint | Response |
 | --- | --- |
-| `GET state` | `setup` (`{ problem }`), `counts` (`{ needsYou, working, review, archive, activeAgents, backgroundTasks }`), and `health` entries |
+| `GET state` | `setup` (`{ problem }`), `counts` (`{ todo, inProgress, inReview, blocked, done, activeAgents, backgroundTasks }`), and `health` entries |
 | `GET search?q=<query>` | `{ tickets }` matching `SA-#`, Ticket id, title, worktree name, origin prompt, or summary |
-| `GET tickets?state=<all\|open\|needs_you\|working\|review\|archive\|person\|idle\|ended>&offset=<n>&limit=<n>` | Paginated `TicketRow` items (`{ items, total, next_offset }`) |
+| `GET tickets?state=<all\|open\|ended\|done\|todo\|in_progress\|in_review\|blocked\|person\|working\|idle>&offset=<n>&limit=<n>` | Paginated `TicketRow` items (`{ items, total, next_offset }`) |
 | `GET tickets/:id` | Full `TicketPageView` including `workspace.git`, `backgroundTasks`, `telemetry`, and `timeline` |
 
 ## Setup checks
