@@ -516,8 +516,14 @@ export class DshExecutor implements Executor {
     const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
     if (!current()) return
     const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
+    const preparedExecution = this.host.store.tickets.get(ticket.id)?.execution
+    const location = {
+      execution_directory: preparedExecution?.directory,
+      target_project_directory: preparedExecution?.target?.path,
+      git_worktree: !!preparedExecution?.worktree?.path,
+    }
     const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })
-      : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
+      : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...location, ...(brief ? { assignment: brief } : {}),
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
         ...(batch.length ? { batch } : {}), ...retried })
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first

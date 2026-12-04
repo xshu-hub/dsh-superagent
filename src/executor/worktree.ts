@@ -18,16 +18,21 @@ async function entryExists(path: string): Promise<boolean> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error }
 }
 
-/** An ordinary folder gets a ticket directory. A broken repository or inaccessible target must surface its error. */
-export async function worktreeIntent(ctx: Context, target: string, branch: string, signal: AbortSignal): Promise<Intent | undefined> {
+/** Detect a repository or linked worktree from the filesystem before using Git. */
+export async function hasGitMarker(target: string): Promise<boolean> {
   if (!(await stat(target)).isDirectory()) throw new Error('Target workspace is not a directory: ' + target)
   let directory = await realpath(target)
   for (;;) {
-    if (await entryExists(join(directory, '.git'))) break
+    if (await entryExists(join(directory, '.git'))) return true
     const parent = dirname(directory)
-    if (directory === parent) return undefined
+    if (directory === parent) return false
     directory = parent
   }
+}
+
+/** An ordinary folder gets a ticket directory. A broken repository or inaccessible target must surface its error. */
+export async function worktreeIntent(ctx: Context, target: string, branch: string, signal: AbortSignal): Promise<Intent | undefined> {
+  if (!await hasGitMarker(target)) return undefined
   const repositoryRoot = await realpath(await git(ctx, target, signal, 'rev-parse', '--show-toplevel'))
   const baseCommit = await git(ctx, target, signal, 'rev-parse', '--verify', 'HEAD^{commit}')
   return { repositoryRoot, baseCommit, branch }

@@ -30,6 +30,8 @@ export interface Trigger {
   human: boolean
   /** A shared conversation delegates each new human message to its router before any worker receives it. */
   individuallyRouted?: true
+  /** The original human message when this Trigger carries one quoted part of it. */
+  parentTriggerId?: string
   /** Source-declared: the sender addressed the agent, by mentioning it or in a direct message to it. */
   addressed?: 'mention' | 'direct'
   at: string
@@ -44,6 +46,7 @@ export interface Trigger {
 export interface TriggerDisposition {
   /** Rejected by the source scope filter before entering the domain, for the Source's reason. */
   routedTo?: { kind: 'accept' | 'stop' | 'attach'; ticketId: string }
+  splitTickets?: string[]
   filtered?: Reason
   evalId?: string
   decisionId?: string

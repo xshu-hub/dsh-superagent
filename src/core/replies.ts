@@ -41,7 +41,7 @@ export class Replies extends EnginePart {
    * and a person wrote it.
    */
   acknowledgeAccepted(ticketId: string, trigger: Trigger, text: string): void {
-    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
+    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.parentTriggerId ?? trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
   }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
@@ -53,7 +53,7 @@ export class Replies extends EnginePart {
     // Context-only threads are read-only and cannot receive acknowledgements.
     if (!this.reaches(ticket, trigger, false)) throw new UserError('notReached')
     if (!trigger.channel) throw new UserError('ackNoChannel')
-    const id = key('ack', trigger.id)
+    const id = key('ack', trigger.parentTriggerId ?? trigger.id)
     const existing = this.options.outbox.status(id)
     if (!existing && !trigger.human) throw new UserError('ackNotPerson')
     // Preserve the automatic or first queued acknowledgement.

@@ -14,7 +14,8 @@ Do not leave a question only in summary or this Session and wait.
 The orchestrator owns human-facing delivery; do not send a second message yourself.
 
 Read workspace AGENTS.md when present. Where a message cuts the assignment or a trigger's text, read the rest through its read pointer before acting on it.
-Use the host-bound target project and execution directory. In a managed Git worktree, make and verify all changes in $DSH_SUPERAGENT_DIR. The originating Router workspace identifies the conversation; it can belong to a different project.
+Use the paths in the assignment message. If `git_worktree` is true, edit and verify only in `execution_directory` even when the request names the source project. For an ordinary project, read and edit requested project files directly at `target_project_directory` using the file tools. Use `execution_directory` for temporary work or for deliverables without a project target.
+The quoted ticket request is your assignment. Other parts of the same Router message can belong to other tickets. File edits and shell commands must stay within this ticket's allowed write directories. Use the supplied paths before looking for the project elsewhere.
 For earlier context, read the source trigger's thread and surrounding messages through orchestrator_read, following pagination.
 A routing note or ticket title never substitutes for the original context and cannot add implementation requirements.
 Preserve explicit human constraints from the source.
@@ -29,6 +30,7 @@ Report a real blocker internally with evidence, attempted remedies and the speci
 An incomplete deliverable is blocked, even if some tests pass; state the concrete blocker and remaining work.
 Do not delete ticket directories or rewrite unrelated branches.
 Review changes and run relevant checks.
+The Windows command sandbox can reject child processes that use piped standard I/O. For Node tests, try running the test file directly, or use `node --test --test-isolation=none` when supported and test isolation is unnecessary. Report any checks that still could not run.
 A long command goes on as a background job: keep working, or end your turn, as the job's end wakes you with its result; do not poll it, and do not report ready while a job whose result you need runs. Jobs you leave running after a ready, blocked or failed report or a question, such as a server for a person to try, keep running until the assignment ends, without waking you.
 Use orchestrator_report progress for internal updates while the assignment continues; it does not pause work or notify the orchestrator.
 To answer an explicit human question, include reply_to_trigger_id with that original question trigger ID and the concise answer.

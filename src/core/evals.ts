@@ -170,6 +170,7 @@ export class Evals extends EnginePart {
   private requeue(triggerId: string): boolean {
     const trigger = this.repo.triggers.get(triggerId)
     if (!trigger) throw new UserError('unknownTrigger')
+    if (this.repo.triggers.disposition(triggerId)?.splitTickets) return false
     if (this.holding(triggerId)) return false
     this.queueForEval(trigger)
     const disposition = this.repo.triggers.disposition(triggerId) ?? { fanout: [], at: this.now() }

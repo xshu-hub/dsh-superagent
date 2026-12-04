@@ -235,7 +235,8 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
   expect(runtime.store.replyStatus(key('ack', trigger.id))).toBe('sent')
   expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: '收到，修复回归。' }))
   const first = relays(sessionId)[0]!
-  expect(first).toEqual({ ticket_id: ticket.id, title: '修复回归', trigger: expect.objectContaining({ trigger_id: trigger.id, from: MEMBER,
+  expect(first).toEqual({ ticket_id: ticket.id, title: '修复回归', execution_directory: ticket.execution!.directory,
+    git_worktree: false, trigger: expect.objectContaining({ trigger_id: trigger.id, from: MEMBER,
     thread: `feishu:${CHAT}:om_1`, text: trigger.text }) })
   expect(first.trigger).not.toHaveProperty('read')
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })

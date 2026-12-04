@@ -20,6 +20,7 @@ import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 import { MEMORY_GUIDE, type SessionMemory } from './session-memory.ts'
+import { installWorkerSandbox } from './worker-sandbox.ts'
 
 export { ROUTER_PRESET }
 /** The agent preset Executor Sessions are created with, defined in `cordis.patch.yml`. */
@@ -94,8 +95,11 @@ export class Sessions {
     }, { ordered: 'session' })
   }
   /** Subscribes to host agent and preset events so Router and Worker sessions are decorated synchronously before their first step. */
+  private disposeSandbox?: () => void
+
   install(): void {
     const ctx = this.ctx
+    this.disposeSandbox = installWorkerSandbox(ctx, agent => this.workerTicket(agent))
     ctx.on('agent/pre-step', async (packet, next) => {
       const result = await next()
       const binding = this.bindings.get(packet.agent)
@@ -382,13 +386,19 @@ export class Sessions {
     })]
   }
   private limitSubagent(agent: Agent): void {
+    const ticket = this.workerTicket(agent)
+    if (!ticket) return
+    this.bindings.set(agent, { disposers: this.workOnly(agent, ticket.id), role: 'worker', subagent: true })
+  }
+  private workerTicket(agent: Agent): Ticket | undefined {
+    const own = this.ticketOf(agent)
+    if (own) return own
     let parent = agent.session?.header?.parentSession
     for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
       parent = this.ctx.agents.get(parent)?.session?.header?.parentSession
     }
     const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
-    if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), role: 'worker', subagent: true })
+    return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
   private promptFor(agent: Agent, bind: boolean): PromptVersion {
     const version = this.host.prompts.current()
@@ -411,5 +421,8 @@ export class Sessions {
   routerAgents(): Agent[] {
     return [...this.bindings.entries()].flatMap(([agent, binding]) => binding.role === 'orchestrator' ? [agent] : [])
   }
-  dispose(): void { for (const agent of [...this.bindings.keys()]) this.release(agent) }
+  dispose(): void {
+    this.disposeSandbox?.()
+    for (const agent of [...this.bindings.keys()]) this.release(agent)
+  }
 }

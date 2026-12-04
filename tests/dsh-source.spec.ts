@@ -18,6 +18,7 @@ import { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
 import { key } from '../src/core/index.ts'
 import { messageId } from '../src/app/delivery.ts'
+import { installWorkerSandbox } from '../src/app/worker-sandbox.ts'
 import { deferred } from './fixtures/async.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
 import { workerGitConfig } from '../src/infra/environment.ts'
@@ -618,6 +619,90 @@ describe('DSH Superagent Router Source', () => {
     }] })
     return (result.results as { ticket: { ticket_id: string } }[])[0]!.ticket.ticket_id
   }
+
+  it('routes one message to separate projects and gives each Worker only its own request', async () => {
+    const h = harness = await createHarness()
+    const router = h.createChatSession('split-router', { cwd: h.workspaceDir, workspaceId: 'ws-user' })
+    const guide = await h.ctx.workspaceRegistry.create(mkdtempSync(join(h.workspaceDir, 'guide-')))
+    const cli = await h.ctx.workspaceRegistry.create(gitWorkspace(h, 'cli-'))
+    installForge(h, async (_record, save) => { save() })
+    const entries = [
+      { title: 'Guide', worktree_name: 'guide', workspace_id: guide.id, excerpt: 'Update the guide at ' + guide.path },
+      { title: 'CLI', worktree_name: 'batch', workspace_id: cli.id, excerpt: 'Add batch conversion at ' + cli.path },
+      { title: 'Checklist', worktree_name: 'checklist', excerpt: 'Create a trial checklist here.' },
+    ]
+    const shared = 'Keep the examples suitable for beginners.'
+    const triggerId = dshTriggerId('trial')
+    await h.submitMessage(router, human('trial', [...entries.map(entry => entry.excerpt), shared].join('\n')))
+    const args = { trigger_id: triggerId, items: entries, shared_context: shared, acknowledgement: 'I will prepare the guide, CLI and checklist.' }
+    const split = (items = entries) => h.runTool(router.id, 'orchestrator_split', { ...args, items })
+    await expect(split([entries[0]!, { ...entries[0]!, title: 'Duplicate' }])).rejects.toThrow('distinct, exact quotation')
+    expect(h.runtime.store.tickets.list()).toHaveLength(0)
+    const first = await split()
+    expect(first.tickets).toHaveLength(3)
+    expect(await split()).toMatchObject({ tickets: first.tickets, reused: true })
+    await h.runtime.idle()
+    const tickets = h.runtime.store.tickets.list()
+    expect(tickets).toHaveLength(3)
+    expect(h.runtime.store.replyStatus(key('ack', triggerId))).toBeDefined()
+    for (const [index, entry] of entries.entries()) {
+      const ticket = tickets.find(item => item.title === entry.title)!
+      const source = h.runtime.store.triggers.get(ticket.origin.triggerId)
+      expect(source).toMatchObject({ text: entry.excerpt + '\n\n' + shared, parentTriggerId: triggerId })
+      expect(h.runtime.store.replyStatus(key('ack', ticket.origin.triggerId))).toBeUndefined()
+      expect(ticket.execution?.target?.id).toBe(entry.workspace_id ?? 'ws-user')
+      const messages = h.agents.get(workerSessionId(ticket.id))?.inbox.nextTurn.flatMap(message =>
+        message.content.flatMap(block => block.type === 'text' ? [block.text.replaceAll('\\\\', '\\')] : []))
+      const assignment = h.agents.get(workerSessionId(ticket.id))?.inbox.nextTurn[0]?.content[0]
+      expect(assignment?.type === 'text' && JSON.parse(assignment.text)).toMatchObject({
+        execution_directory: ticket.execution?.directory,
+        target_project_directory: ticket.execution?.target?.path,
+        git_worktree: entry.title === 'CLI',
+      })
+      for (const [other, sibling] of entries.entries()) {
+        expect(messages?.some(message => message.includes(sibling.excerpt.replaceAll('\\\\', '\\'))), messages?.join('\n')).toBe(other === index)
+      }
+    }
+    expect(tickets.find(ticket => ticket.title === 'CLI')?.execution?.worktree?.path).toBeTruthy()
+    expect(tickets.find(ticket => ticket.title === 'Guide')?.execution?.worktree).toBeUndefined()
+  })
+
+  it('binds the native Worker policy to the actual Git checkout throughout a tool call', async () => {
+    const h = harness = await createHarness()
+    const source = gitWorkspace(h, 'repo-')
+    const workspace = await h.ctx.workspaceRegistry.create(source)
+    const router = h.createChatSession('isolation-router', { cwd: source, workspaceId: workspace.id })
+    installForge(h, async (_record, save) => { save() })
+    const id = await newTicket(h, router, 'isolation', workspace.id)
+    await h.runtime.idle()
+    const worker = h.agents.get(workerSessionId(id))!
+    const ticket = h.runtime.store.tickets.get(id)!
+    const checkout = ticket.execution?.worktree?.path
+    expect(checkout).toBeTruthy()
+
+    const ctx = new Context()
+    const base = { mode: 'danger-full-access', workspaceRoot: source, additionalWritableRoots: [source] }
+    const policy = { resolve: (_request: { session: Session }) => base }
+    ctx.reflect.provide('sandboxPolicy', policy)
+    ctx.reflect.provide('sandbox', {})
+    ctx.reflect.provide('fs', { sandboxMode: 'workspace-write' })
+    const dispose = installWorkerSandbox(ctx, () => ticket)
+    const request = { session: worker.session }
+    const execute = (args: object) => ctx.waterfall('tools/execute', {
+      name: 'write', agent: worker as unknown as Agent, arguments: args,
+    } as never, async () => {
+      await Promise.resolve()
+      expect(policy.resolve(request)).toMatchObject({ mode: 'workspace-write', workspaceRoot: checkout, additionalWritableRoots: [] })
+      expect(policy.resolve({ session: router.session })).toBe(base)
+      return { content: [] }
+    })
+    try {
+      expect(policy.resolve(request)).toBe(base)
+      expect(await execute({})).toEqual({ content: [] })
+      expect(await execute({ sandbox_permissions: 'require_escalated' })).toMatchObject({ isError: true })
+      expect(policy.resolve(request)).toBe(base)
+    } finally { dispose() }
+  })
 
   it('accepts an explicit project path from another workspace and reuses it on later tickets', async () => {
     const h = harness = await createHarness(), router = h.createChatSession('sample')

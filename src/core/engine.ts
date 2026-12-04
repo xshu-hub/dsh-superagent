@@ -1,5 +1,6 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
+import { key } from './ids.ts'
 import { isoTime, liveTicket, threadKey } from './model.ts'
 import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
@@ -15,6 +16,8 @@ export type { WorkerReport } from './assignments.ts'
 export type { Outcome } from './evals.ts'
 export type { ReceiveResult } from './intake.ts'
 export type { Reply, ReplyRequest } from './replies.ts'
+
+type SplitPart = { excerpt: string; outcome: Extract<Outcome, { kind: 'accept' }> }
 
 /**
  * Single transactional entry point for mutating Triggers, Threads, Decisions, Tickets, and Assignments.
@@ -101,6 +104,7 @@ export class Engine {
     return this.repo.atomic(() => {
       const individual = this.repo.triggers.get(triggerId)?.individuallyRouted
       const existing = individual && this.repo.triggers.disposition(triggerId)
+      if (existing?.splitTickets) throw new UserError('alreadyRouted')
       if (existing?.routedTo) {
         const previous = existing.decisionId && this.repo.decisions.get(existing.decisionId)
         if (previous && previous.kind === outcome.kind && previous.ticketId === existing.routedTo.ticketId
@@ -114,6 +118,39 @@ export class Engine {
           routedTo: { kind: decision.kind, ticketId: decision.ticketId } })
       }
       return decision
+    })
+  }
+  /** Route separately authorised excerpts as independent tickets in a single transaction. */
+  split(triggerId: string, parts: readonly SplitPart[], acknowledgement: string, shared = ''): Ticket[] {
+    return this.repo.atomic(() => {
+      const source = this.repo.triggers.get(triggerId)
+      if (!source) throw new UserError('unknownTrigger')
+      if (!source.human || !source.individuallyRouted || source.parentTriggerId) throw new UserError('notExplicit')
+      const existing = this.repo.triggers.disposition(triggerId)
+      if (existing?.splitTickets) return existing.splitTickets.map(id => this.repo.tickets.get(id)!)
+      if (existing?.routedTo) throw new UserError('alreadyRouted')
+      if (parts.length < 2 || parts.length > 12) throw new Error('Split into 2–12 independent requests.')
+      const ranges: { start: number; end: number }[] = []
+      for (const text of [...parts.map(part => part.excerpt), ...shared ? [shared] : []]) {
+        const start = source.text.indexOf(text)
+        const end = start + text.length
+        if (!text.trim() || start < 0 || source.text.indexOf(text, start + 1) >= 0 || ranges.some(r => start < r.end && end > r.start)) {
+          throw new Error('Each work item and shared instruction must be a distinct, exact quotation from the user message.')
+        }
+        ranges.push({ start, end })
+      }
+      const original = this.decide(triggerId, { kind: 'ignore', reason: 'Routed as separate parts of the same message.' })
+      if (original.kind !== 'ignore' || original.strength !== 'explicit') throw new UserError('notExplicit')
+      const tickets = parts.map(({ excerpt, outcome }, index) => {
+        const id = key('split-trigger', source.id, String(ranges[index]!.start))
+        const child: Trigger = { ...source, id, parentTriggerId: source.id, text: shared ? `${excerpt}\n\n${shared}` : excerpt }
+        if (this.intake.receive(child) !== 'stored') throw new Error('A split request could not be admitted.')
+        const decision = this.decide(id, { ...outcome, acknowledgement: index === 0 ? acknowledgement : undefined })
+        if (decision.kind !== 'accept' || !decision.ticketId) throw new Error('A split request could not be accepted.')
+        return this.repo.tickets.get(decision.ticketId)!
+      })
+      this.repo.triggers.saveDisposition(source.id, { ...this.repo.triggers.disposition(source.id)!, splitTickets: tickets.map(t => t.id) })
+      return tickets
     })
   }
   /**
@@ -133,7 +170,7 @@ export class Engine {
       const prior = this.repo.triggers.disposition(triggerId)
       if (source?.individuallyRouted) {
         if (prior?.routedTo?.kind === 'attach' && prior.routedTo.ticketId === ticketId) return this.repo.tickets.get(ticketId)!
-        if (prior?.routedTo) throw new UserError('alreadyRouted')
+        if (prior?.routedTo || prior?.splitTickets) throw new UserError('alreadyRouted')
         const thread = this.repo.threads.get(threadKey(source.threads[0]!))!
         const gate = this.options.policy().gate(source, thread, thread.subscriptions.flatMap(id => this.repo.tickets.get(id) ?? []))
         if (prior?.filtered || !gate.admissible || gate.strength !== 'explicit') throw new UserError('notExplicit')
@@ -289,7 +326,7 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'split' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */

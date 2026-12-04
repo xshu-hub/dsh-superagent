@@ -98,6 +98,7 @@ The client bundle (`src/client/index.tsx`) registers only the **Superagent** sid
 | `src/app/profile-memory.ts` | Scoped preferences, evidence, suppression and ordering in SQLite |
 | `src/app/memory-panel.ts` | Browser owner, worker-filtered workspace scope and version-checked memory create/edit/forget/toggle operations |
 | `src/app/session-memory.ts` | Human identity and workspace resolution, session context and shared memory tool |
+| `src/app/worker-sandbox.ts` | Native DSH sandbox write boundaries for Worker tools |
 | `src/app/store.ts` | SQLite `Store` implementation and schema management |
 | `src/app/store-read.ts` | Read-only SQLite queries for Ticket views, timelines and search |
 | `src/app/effects.ts` | Durable SQLite `Effects` queue with coalescing, concurrency limits and backoff |

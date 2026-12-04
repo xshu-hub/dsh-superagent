@@ -1,6 +1,7 @@
 /** Router Session tools for routing triggers, assessing candidates, reading ticket context, and recording replies. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { basename, isAbsolute } from 'node:path'
 import { z } from 'zod'
 import { UserError, followupOwners, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
@@ -19,7 +20,7 @@ const RoutingNoteSchema = z.string().trim()
 
 export interface MainToolsHost {
   readonly context: Context
-  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
+  readonly engine: Pick<EngineForMainSession, 'decide' | 'split' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'receipts' | 'settings'>
   readonly sessions: Pick<Sessions, 'modelRetry'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
@@ -161,6 +162,58 @@ function routeTool(host: MainToolsHost, agent: Agent): Tool {
   })
 }
 
+/** Split one human message into separately authorised, separately scoped tickets. */
+function splitTool(host: MainToolsHost, agent: Agent): Tool {
+  const part = z.object({
+    excerpt: z.string().trim().min(1).max(12_000).describe('One exact contiguous quotation from the user message authorising this independent work item.'),
+    title: z.string().trim().min(1).max(200),
+    worktree_name: WorktreeNameSchema,
+    workspace_id: z.string().trim().min(1).nullish().describe('Registered project ID for this item. Omit for the Router workspace.'),
+    workspace_path: z.string().trim().min(1).nullish().describe('Absolute project directory explicitly named in this excerpt.'),
+  }).strict()
+  return tool({
+    name: 'orchestrator_split',
+    description: 'Create separate tickets for independent requests in ONE human message, especially requests for different projects. Call once with all items. Acknowledge the group once.',
+    schema: z.object({ trigger_id: z.string(), acknowledgement: AcknowledgementSchema, items: z.array(part).min(2).max(12),
+      shared_context: z.string().trim().max(4000).nullish().describe('Optional exact, separate quotation of an instruction that applies to every item.') }).strict(),
+    execute: async (args, signal) => {
+      const source = host.store.triggers.get(args.trigger_id)
+      if (!source?.human || !source.individuallyRouted || source.parentTriggerId || source.meta.sessionId !== agent.id)
+        throw new Error('Split requires a new human request from this Router conversation.')
+      const prior = host.store.triggers.disposition(source.id)
+      if (prior?.splitTickets) return { tickets: prior.splitTickets.flatMap(id => {
+        const ticket = host.store.tickets.get(id)
+        return ticket ? [ticketCard(ticket)] : []
+      }), reused: true }
+      if (prior?.routedTo) throw new UserError('alreadyRouted')
+      const entries = []
+      for (const item of args.items) {
+        const normalize = (s: string) => process.platform === 'win32' ? s.toLowerCase().replaceAll('\\', '/') : s
+        const text = normalize(item.excerpt)
+        if (!source.text.includes(item.excerpt)) throw new Error('Quote the work item directly from the user message.')
+        let workspaceId = item.workspace_id
+        if (item.workspace_path) {
+          if (!isAbsolute(item.workspace_path) || !text.includes(normalize(item.workspace_path)))
+            throw new Error('The exact target directory must be named in the quoted work item.')
+          signal.throwIfAborted()
+          workspaceId = (await host.context.workspaceRegistry.create(item.workspace_path)).id
+        } else if (workspaceId && workspaceId !== source.meta.workspaceId) {
+          const workspace = host.context.workspaceRegistry.list().find(value => value.id === workspaceId)
+          if (!workspace || ![workspace.path, basename(workspace.path), workspace.title].some(name => name && text.includes(normalize(name))))
+            throw new Error('Select the registered project named in this work item.')
+        }
+        entries.push({ excerpt: item.excerpt, outcome: { kind: 'accept' as const, title: item.title, scope: item.excerpt,
+          reason: { code: 'explicitRouted' }, name: item.worktree_name, ...workspaceId ? { workspaceId } : {} } })
+      }
+      signal.throwIfAborted()
+      if (!isRouterSession(host.context, agent.session)) throw new Error('The originating session is no longer a Superagent Router.')
+      const tickets = host.engine.split(source.id, entries, args.acknowledgement, args.shared_context ?? '')
+      host.requestPass()
+      return { tickets: tickets.map(ticketCard) }
+    },
+  })
+}
+
 /** Builds a Router Session's tools; `agent` scopes resource reads to that Session. */
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions }
@@ -168,6 +221,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id)),
     routeTool(host, agent),
+    splitTool(host, agent),
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
